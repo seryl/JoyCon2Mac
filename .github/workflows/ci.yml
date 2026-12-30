@@ -1,0 +1,65 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  build-and-test:
+    # macos-15 ships an Xcode with a DriverKit SDK. If the image is retired,
+    # macos-14 also works for the test and type-check lanes; the dext build
+    # (build_all.sh) needs an Xcode whose DriverKit SDK supports the
+    # deployment target in build_driver.sh.
+    runs-on: macos-15
+
+    env:
+      # Ad hoc signing; every build script defaults to "-" when unset.
+      CODE_SIGN_IDENTITY: "-"
+
+    steps:
+      - name: Check out
+        uses: actions/checkout@v4
+        with:
+          # version.sh derives the app version from the nearest vX.Y.Z tag.
+          fetch-depth: 0
+
+      - name: Select Xcode
+        run: |
+          if [ -d /Applications/Xcode.app ]; then
+            sudo xcode-select -s /Applications/Xcode.app
+          fi
+          xcodebuild -version
+          xcrun --sdk driverkit --show-sdk-path
+
+      - name: Unit tests, Swift tests and app type-check
+        run: scripts/run-tests.sh
+
+      - name: DriverKit extension syntax check
+        run: scripts/check-dext-syntax.sh
+
+      - name: Build daemon and GUI app (ad hoc signed)
+        run: ./build_gui.sh
+
+      - name: Build full bundle with DriverKit extension
+        continue-on-error: false
+        run: ./build_all.sh
+
+      # build_all.sh prints "DriverKit build failed" and still exits 0 when
+      # build_driver.sh fails, so the step above cannot catch a broken dext
+      # build on its own. Assert the artefact it is supposed to produce.
+      - name: Assert the dext is embedded in the app bundle
+        run: |
+          DEXT=build/JoyCon2Mac.app/Contents/Library/SystemExtensions/local.joycon2mac.driver.dext
+          if [ ! -d "$DEXT" ]; then
+            echo "::error::DriverKit extension missing at $DEXT (build_driver.sh failed; see the build_all.sh step log)"
+            exit 1
+          fi
+          ls -R "$DEXT"
+          codesign -dv "$DEXT"
+
+      - name: Upload JoyCon2Mac.app
+        uses: actions/upload-artifact@v4
+        with:
+          name: JoyCon2Mac.app
+          path: build/JoyCon2Mac.app
+          if-no-files-found: error

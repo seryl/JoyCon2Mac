@@ -178,6 +178,10 @@ Use an app that sends controller vibration through the DualSense output report p
 - Remove stale Joy-Con entries from macOS Bluetooth settings if needed.
 - Restart the JoyCon2Mac daemon from Settings.
 
+## Continuous Integration
+
+Every push and pull request runs `.github/workflows/ci.yml` on a macOS runner: the CMake/CTest unit tests, the Swift heading-reference tests, the Python gyro pointer math tests, a type-check of the SwiftUI app, a DriverKit syntax check of the dext, then `build_gui.sh` and `build_all.sh`, asserting that the dext landed in `JoyCon2Mac.app` before uploading the bundle as an artifact. Run the same test lanes locally with `scripts/run-tests.sh`, which builds into `build-tests/` so it never disturbs `build/`. Run `scripts/check-dext-syntax.sh` to type-check the driver against the DriverKit SDK without going through Xcode's build system.
+
 ## Build Requirements
 
 - macOS 13 or newer
