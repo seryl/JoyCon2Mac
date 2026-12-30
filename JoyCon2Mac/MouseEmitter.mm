@@ -292,66 +292,26 @@ static double GyroCountsPerDegree(MouseMode mode) {
     return 120.0 / kGyroLegacyScaleRatio;
 }
 
-static bool NormalizeVector(double &x, double &y, double &z) {
-    const double length = std::sqrt(x * x + y * y + z * z);
-    if (length < 0.0001) return false;
-    x /= length;
-    y /= length;
-    z /= length;
-    return true;
-}
-
-static void UpdateFusedGravity(GyroPointerSample &sample, double previousTimestamp) {
-    double accelX = sample.motion.accelX;
-    double accelY = sample.motion.accelY;
-    double accelZ = sample.motion.accelZ;
-    const double accelMagnitude = std::sqrt(accelX * accelX + accelY * accelY + accelZ * accelZ);
-    const bool accelValid = NormalizeVector(accelX, accelY, accelZ);
-
-    if (!sample.gravityValid) {
-        if (!accelValid) return;
-        sample.gravityX = accelX;
-        sample.gravityY = accelY;
-        sample.gravityZ = accelZ;
-        sample.gravityValid = true;
-        return;
-    }
-
-    double dt = sample.timestamp - previousTimestamp;
-    if (previousTimestamp <= 0 || dt <= 0 || dt > kGyroFreshSeconds) return;
-
-    const double degreesToRadians = M_PI / 180.0;
-    const double omegaX = (sample.motion.gyroX - sample.biasX) * degreesToRadians;
-    const double omegaY = (sample.motion.gyroY - sample.biasY) * degreesToRadians;
-    const double omegaZ = (sample.motion.gyroZ - sample.biasZ) * degreesToRadians;
-    const double crossX = omegaY * sample.gravityZ - omegaZ * sample.gravityY;
-    const double crossY = omegaZ * sample.gravityX - omegaX * sample.gravityZ;
-    const double crossZ = omegaX * sample.gravityY - omegaY * sample.gravityX;
-    sample.gravityX -= crossX * dt;
-    sample.gravityY -= crossY * dt;
-    sample.gravityZ -= crossZ * dt;
-    NormalizeVector(sample.gravityX, sample.gravityY, sample.gravityZ);
-
-    if (!accelValid || std::fabs(accelMagnitude - 1.0) >= 0.10) return;
-    const double alignment = std::clamp(sample.gravityX * accelX
-                                      + sample.gravityY * accelY
-                                      + sample.gravityZ * accelZ, -1.0, 1.0);
-    const double errorAngle = std::acos(alignment);
-    const double correctionLimit = 10.0 * degreesToRadians;
-    if (errorAngle >= correctionLimit) return;
-
-    // Correct integration drift only when acceleration agrees with predicted
-    // gravity. Translational hand acceleration must not steer the pointer.
-    const double confidence = 1.0 - errorAngle / correctionLimit;
-    const double correction = std::clamp(dt * 4.0 * confidence, 0.0, 1.0);
-    sample.gravityX += (accelX - sample.gravityX) * correction;
-    sample.gravityY += (accelY - sample.gravityY) * correction;
-    sample.gravityZ += (accelZ - sample.gravityZ) * correction;
-    NormalizeVector(sample.gravityX, sample.gravityY, sample.gravityZ);
+// World up in the body frame, from the tracked orientation: the last row of
+// the body-to-world rotation matrix. This is the direction the accelerometer
+// reads at rest (+1 G along whichever body axis points up), so it replaces the
+// separate accelerometer-fused gravity estimate the pointer math used to keep.
+// The tracker is updated from the same report before this is read.
+static void BodyFrameUp(const OrientationTracker &orientation,
+                        double &upX, double &upY, double &upZ) {
+    const double w = orientation.w(), x = orientation.x();
+    const double y = orientation.y(), z = orientation.z();
+    upX = 2 * (x * z - w * y);
+    upY = 2 * (y * z + w * x);
+    upZ = 1 - 2 * (x * x + y * y);
 }
 
 static void UpdatePointerRates(GyroPointerSample &sample, JoyConSide side) {
-    if (!sample.gravityValid) return;
+    // No orientation yet (no accelerometer reading has arrived): no rates, as
+    // before the first up-vector estimate.
+    if (!sample.orientation.valid()) return;
+    double upX, upY, upZ;
+    BodyFrameUp(sample.orientation, upX, upY, upZ);
     const double gyroX = sample.motion.gyroX - sample.biasX;
     const double gyroY = sample.motion.gyroY - sample.biasY;
     const double gyroZ = sample.motion.gyroZ - sample.biasZ;
@@ -361,7 +321,7 @@ static void UpdatePointerRates(GyroPointerSample &sample, JoyConSide side) {
     //
     // Sign: by the right-hand rule, rotation about an axis pointing UP is
     // positive when turning LEFT (counter-clockwise seen from above). The
-    // tracked vector points up (see GyroPointerSample), so the projection is
+    // tracked vector points up (see BodyFrameUp), so the projection is
     // negated to make a turn to the RIGHT positive, which is what the cursor
     // and stick expect. The reference code gets the same result by tracking
     // gravity as -accel, pointing down.
@@ -375,7 +335,7 @@ static void UpdatePointerRates(GyroPointerSample &sample, JoyConSide side) {
     // the left's by a half turn about X, which flips Y and Z on both the gyro
     // and the accelerometer, so this dot product and gyro X (pitch) come out
     // the same for both controllers. That is why Fused can average them.
-    const double worldYaw = -(gyroY * sample.gravityY + gyroZ * sample.gravityZ);
+    const double worldYaw = -(gyroY * upY + gyroZ * upZ);
     const double relaxedYaw = std::min(std::fabs(worldYaw) * std::sqrt(2.0),
                                        std::hypot(gyroY, gyroZ));
     (void)side;
@@ -744,7 +704,8 @@ static bool GyroSampleUsable(const GyroPointerSample &sample, double now) {
             sample.stationarySamples = 0;
             sample.sumX = sample.sumY = sample.sumZ = 0;
         }
-        UpdateFusedGravity(sample, previousTimestamp);
+        // The tracker is the only orientation estimate: UpdatePointerRates
+        // below reads the up direction from it, so it is updated first.
         sample.orientation.update(sample.motion.gyroX - sample.biasX,
                                   sample.motion.gyroY - sample.biasY,
                                   sample.motion.gyroZ - sample.biasZ,
@@ -1218,7 +1179,7 @@ static NSString *GyroCalibrationLine(char side, const GyroPointerSample &sample)
     settings.fullDeflectionRate = _gyroStickFullDeflectionRate;
     settings.minimumOutput = _gyroStickMinimumOutput;
     settings.responseCurve = _gyroStickResponseCurve;
-    _gyroStickShaper.process(rates.yaw, -rates.pitch, settings,
+    _gyroStickShaper.process(rates.yaw, -rates.pitch, dt, settings,
                              _gyroRightStickX, _gyroRightStickY);
 }
 

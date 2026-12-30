@@ -131,7 +131,11 @@ def rotate_about_x_half_turn(vector):
 
 
 def pointer_from_motion(gyro, accel):
-    """Pointer (dx, dy) for one 0.1 s sample of raw gyro (deg/s) and accel (G)."""
+    """Pointer (dx, dy) for one 0.1 s sample of raw gyro (deg/s) and accel (G).
+
+    `up` stands for the OrientationTracker's body-frame up direction, which at
+    rest is the accelerometer direction (see track_up).
+    """
     up = normalize(accel)
     yaw = player_space_yaw(gyro[1], gyro[2], up)
     return gyro_pointer_delta(gyro[0], yaw, 0.1, 1.0)
@@ -141,28 +145,49 @@ def raw_accel_player_space_yaw(gyro_y, gyro_z, accel):
     return player_space_yaw(gyro_y, gyro_z, normalize(accel))
 
 
-def update_gravity(gravity, gyro, accel, dt):
-    accel_magnitude = math.sqrt(sum(component * component for component in accel))
-    accel_direction = normalize(accel)
+# OrientationTracker.h: how fast the tilt follows the accelerometer, and how
+# far from 1 G the accelerometer stops being trusted at all.
+TRACKER_GRAVITY_TIME_CONSTANT = 0.7
+TRACKER_GRAVITY_TOLERANCE = 0.3
+
+
+def track_up(up, gyro, accel, dt):
+    """Body-frame up vector after one OrientationTracker.update().
+
+    The daemon keeps one orientation estimate (the quaternion tracker) and the
+    pointer math reads world up in the body frame from it. This models that
+    vector's step: the gyro turns it the opposite way to the body, then it is
+    pulled toward the accelerometer direction by the fraction
+    trust * (1 - exp(-dt / tau)) of the angle between them, with trust fading
+    linearly to zero at TRACKER_GRAVITY_TOLERANCE from 1 G. (The tracker's
+    levelTowards() rotates the quaternion in the world frame; for the
+    body-frame up vector that is exactly this slerp.)
+    """
     omega = tuple(component * math.pi / 180.0 for component in gyro)
     cross = (
-        omega[1] * gravity[2] - omega[2] * gravity[1],
-        omega[2] * gravity[0] - omega[0] * gravity[2],
-        omega[0] * gravity[1] - omega[1] * gravity[0],
+        omega[1] * up[2] - omega[2] * up[1],
+        omega[2] * up[0] - omega[0] * up[2],
+        omega[0] * up[1] - omega[1] * up[0],
     )
-    predicted = normalize(tuple(value - cross_value * dt for value, cross_value in zip(gravity, cross)))
-    if accel_direction is None or abs(accel_magnitude - 1.0) >= 0.10:
-        return predicted
-    alignment = max(-1.0, min(1.0, sum(a * b for a, b in zip(predicted, accel_direction))))
-    error_angle = math.acos(alignment)
-    correction_limit = math.radians(10.0)
-    if error_angle >= correction_limit:
-        return predicted
-    confidence = 1.0 - error_angle / correction_limit
-    correction = max(0.0, min(1.0, dt * 4.0 * confidence))
-    return normalize(
-        tuple(value + (target - value) * correction for value, target in zip(predicted, accel_direction))
-    )
+    up = normalize(tuple(value - cross_value * dt for value, cross_value in zip(up, cross)))
+    accel_magnitude = math.sqrt(sum(component * component for component in accel))
+    trust = 1.0 - abs(accel_magnitude - 1.0) / TRACKER_GRAVITY_TOLERANCE
+    if trust <= 0.0:
+        return up
+    measured = normalize(accel)
+    amount = trust * (1.0 - math.exp(-dt / TRACKER_GRAVITY_TIME_CONSTANT))
+    alignment = max(-1.0, min(1.0, sum(a * b for a, b in zip(up, measured))))
+    angle = math.acos(alignment)
+    if angle < 1e-12:
+        return up
+    perpendicular = normalize(tuple(m - alignment * u for m, u in zip(measured, up)))
+    theta = angle * amount
+    return tuple(u * math.cos(theta) + p * math.sin(theta) for u, p in zip(up, perpendicular))
+
+
+def angle_between_degrees(a, b):
+    alignment = max(-1.0, min(1.0, sum(x * y for x, y in zip(a, b))))
+    return math.degrees(math.acos(alignment))
 
 
 def rate_at(previous_time, previous_rate, current_time, current_rate, target_time):
@@ -543,21 +568,42 @@ class GyroPointerMathTests(unittest.TestCase):
                 0.1, 1.0)
             self.assertAlmostEqual(fused[0], left[0], places=9)
 
-    def test_retained_gravity_rejects_translational_acceleration(self):
-        retained_gravity = (0.0, 0.0, 1.0)
-        contaminated_accel = (0.0, 0.5, 1.0)
-        self.assertAlmostEqual(player_space_yaw(-20.0, 0.0, retained_gravity), 0.0)
-        # Using the raw accelerometer would leak a large false yaw (its sign
-        # does not matter here); the retained estimate must not.
+    def test_tracked_up_rejects_translational_acceleration(self):
+        # Restated when the pointer math moved from its own fused-gravity
+        # vector to the OrientationTracker's up direction. The old version
+        # pinned "a 1.12 G reading leaves the estimate exactly unchanged": a
+        # hard gate at 10% off 1 G. The tracker instead fades its trust in the
+        # accelerometer to zero at 0.3 G from 1 G and pulls the tilt over with
+        # a 0.7 s time constant, so one contaminated report moves the up
+        # vector by a fraction of a degree rather than not at all. The
+        # property the pointer needs is the same: hand acceleration must not
+        # steer the yaw, so the leak is a tiny fraction of what the raw
+        # accelerometer would give, and a reading far from 1 G changes nothing.
+        up = (0.0, 0.0, 1.0)
+        contaminated_accel = (0.0, 0.5, 1.0)     # 1.12 G
+        self.assertAlmostEqual(player_space_yaw(-20.0, 0.0, up), 0.0)
         self.assertGreater(abs(raw_accel_player_space_yaw(-20.0, 0.0, contaminated_accel)), 10.0)
-        updated = update_gravity(retained_gravity, (0.0, 0.0, 0.0), contaminated_accel, 1 / 66.67)
-        self.assertEqual(updated, retained_gravity)
+        updated = track_up(up, (0.0, 0.0, 0.0), contaminated_accel, 1 / 33.3)
+        self.assertLess(angle_between_degrees(updated, up), 1.0)
+        self.assertLess(abs(player_space_yaw(-20.0, 0.0, updated)), 0.5)
+        # A 1.41 G reading is outside the tracker's trust: ignored completely.
+        far_off = (0.0, 1.0, 1.0)
+        self.assertEqual(track_up(up, (0.0, 0.0, 0.0), far_off, 1 / 33.3), up)
 
-    def test_fused_gravity_corrects_small_stationary_drift(self):
+    def test_tracked_up_corrects_small_stationary_drift(self):
+        # Restated as above: the same property (a small steady disagreement
+        # with the accelerometer is corrected gradually, not snapped to), now
+        # with the tracker's step. Resting, the error decays as exp(-t / tau).
         tilted_five_degrees = (0.0, math.sin(math.radians(5.0)), math.cos(math.radians(5.0)))
-        updated = update_gravity((0.0, 0.0, 1.0), (0.0, 0.0, 0.0), tilted_five_degrees, 1 / 66.67)
+        updated = track_up((0.0, 0.0, 1.0), (0.0, 0.0, 0.0), tilted_five_degrees, 1 / 33.3)
         self.assertGreater(updated[1], 0.0)
         self.assertLess(updated[1], tilted_five_degrees[1])
+        up = (0.0, 0.0, 1.0)
+        for _ in range(66):   # 2 s at the Joy-Con's 33 Hz
+            up = track_up(up, (0.0, 0.0, 0.0), tilted_five_degrees, 1 / 33.0)
+        remaining = angle_between_degrees(up, tilted_five_degrees)
+        expected = 5.0 * math.exp(-2.0 / TRACKER_GRAVITY_TIME_CONSTANT)
+        self.assertAlmostEqual(remaining, expected, places=6)
 
     def test_time_aligned_fusion_does_not_cancel_a_reversal(self):
         # Left has already received the reversal packet; Right is one packet

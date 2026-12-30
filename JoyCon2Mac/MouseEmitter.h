@@ -62,12 +62,6 @@ struct GyroPointerSample {
     double timestamp = 0;
     GyroPointerRate rateHistory[4] = {};
     uint8_t rateHistoryCount = 0;
-    // Unit vector the accelerometer reports at rest, tracked through motion.
-    // Despite the name it points UP, away from the ground: an accelerometer
-    // measures the reaction to gravity, not gravity itself.
-    double gravityX = 0;
-    double gravityY = 0;
-    double gravityZ = 0;
     float biasX = 0;
     float biasY = 0;
     float biasZ = 0;
@@ -79,14 +73,15 @@ struct GyroPointerSample {
     bool valid = false;
     bool biasValid = false;
     bool manualPending = false;
-    bool gravityValid = false;
     bool surfaceKnown = false;
     bool onSurface = false;
     bool rearmPending = false;
     double rearmStillStart = 0;
     uint8_t surfaceFrames = 0;
     uint8_t airFrames = 0;
-    OrientationTracker orientation;   // for the GUI's 3D view
+    // The one orientation estimate: the pointer math reads the up direction
+    // from it (player-frame yaw), and the GUI's 3D view shows it.
+    OrientationTracker orientation;
 };
 
 @interface MouseEmitter : NSObject {

@@ -11,10 +11,10 @@
 //    to jump the stick from 0 straight to the minimum output (12%), so the
 //    stick flickered between the two on almost every packet.
 //  - Each packet's rate went straight to the stick, so sensor noise showed up
-//    as a jittery dot at ~62 Hz.
+//    as a jittery dot at the report rate.
 //
 // Fix, in the style of "soft tiered smoothing": small rates are averaged over
-// the last few packets (slow aiming is where jitter is visible), large rates
+// the last ~130 ms (slow aiming is where jitter is visible), large rates
 // pass through untouched (fast turns get no added lag), and between the two
 // the result blends. The minimum output then fades in over a short ramp above
 // the activation rate instead of switching on at once.
@@ -26,7 +26,17 @@ struct GyroStickSettings {
 
 class GyroStickShaper {
 public:
-    static constexpr int kHistory = 8;                 // ~0.13 s at 62 Hz
+    // The moving average covers this much of the controller's own time. It
+    // is sized in seconds, not packets: a Joy-Con 2 reports at ~33 Hz, and a
+    // window of a fixed packet count tuned at one rate would be a different
+    // length (and lag) at another. 8 packets at 62 Hz was the original
+    // tuning; this keeps that length at every rate.
+    static constexpr double kWindowSeconds = 0.13;
+    // Samples the ring buffer can hold. The window is bounded by this as well
+    // as by time, so at steps shorter than kWindowSeconds / kCapacity
+    // (~8 ms, well above any Joy-Con report rate) the window shortens rather
+    // than growing. No allocation; the buffer is part of the object.
+    static constexpr int kCapacity = 16;
     // Real deg/s. Resting noise is ~0.1 deg/s and offsets after calibration
     // well under that; hand tremor while aiming is ~1-2 deg/s.
     static constexpr double kActivationRate = 1.5;     // deg/s; below this is noise/tremor
@@ -41,21 +51,45 @@ public:
         next_ = 0;
     }
 
+    // Samples currently inside the window, newest included. For tests and
+    // telemetry; the average is over exactly these.
+    int windowSamples() const {
+        int samples = 0;
+        double covered = 0;
+        for (int back = 0; back < count_; ++back) {
+            const int index = (next_ - 1 - back + kCapacity) % kCapacity;
+            covered += dt_[index];
+            if (samples > 0 && covered > kWindowSeconds) break;
+            ++samples;
+        }
+        return samples;
+    }
+
     // `x` is yaw rate (right positive), `y` is pitch rate (up positive).
-    void process(double x, double y, const GyroStickSettings &settings,
+    // `dt` is the controller-clock time this sample covers (seconds since the
+    // previous one). A non-positive dt means the gap is unknown (first packet
+    // after a reset, a dropped stretch, a change of clock controller), so the
+    // history before it is forgotten rather than averaged across the hole.
+    void process(double x, double y, double dt, const GyroStickSettings &settings,
                  double &outX, double &outY) {
+        if (!(dt > 0)) reset();
         historyX_[next_] = x;
         historyY_[next_] = y;
-        next_ = (next_ + 1) % kHistory;
-        count_ = std::min(count_ + 1, kHistory);
+        dt_[next_] = dt > 0 ? dt : kWindowSeconds;
+        next_ = (next_ + 1) % kCapacity;
+        count_ = std::min(count_ + 1, kCapacity);
 
+        // Average the newest samples whose combined span fits the window.
+        // The newest always counts, so the average is defined.
         double avgX = 0, avgY = 0;
-        for (int i = 0; i < count_; ++i) {
-            avgX += historyX_[i];
-            avgY += historyY_[i];
+        const int samples = windowSamples();
+        for (int back = 0; back < samples; ++back) {
+            const int index = (next_ - 1 - back + kCapacity) % kCapacity;
+            avgX += historyX_[index];
+            avgY += historyY_[index];
         }
-        avgX /= count_;
-        avgY /= count_;
+        avgX /= samples;
+        avgY /= samples;
 
         const double fullRate = std::max(settings.fullDeflectionRate, kActivationRate + 1.0);
         const double smoothBelow = fullRate * kSmoothBelowFraction;
@@ -84,8 +118,11 @@ public:
     }
 
 private:
-    double historyX_[kHistory] = {};
-    double historyY_[kHistory] = {};
+    // Ring buffer of the most recent samples; next_ is the slot the next
+    // sample goes into, so next_ - 1 is the newest.
+    double historyX_[kCapacity] = {};
+    double historyY_[kCapacity] = {};
+    double dt_[kCapacity] = {};
     int count_ = 0;
     int next_ = 0;
 };
