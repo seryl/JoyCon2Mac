@@ -168,6 +168,90 @@ void TestReaderGoingAwayIsSurvivable() {
     unlink(path.c_str());
 }
 
+std::string MakeTempDir() {
+    char directory[] = "/tmp/joycon2mac-telemetry-XXXXXX";
+    if (!mkdtemp(directory)) {
+        std::perror("mkdtemp");
+        std::exit(2);
+    }
+    return directory;
+}
+
+off_t FileSize(const std::string& path) {
+    struct stat info;
+    if (stat(path.c_str(), &info) != 0) return -1;
+    return info.st_size;
+}
+
+// Review L3: a destination that is not a FIFO must be refused unless the
+// caller asked for a regular file, and a missing path must not be created
+// into one.
+void TestRegularFileRefusedUnlessAllowed() {
+    const std::string directory = MakeTempDir();
+
+    // An existing regular file, FIFO-only mode: refused, counted, untouched.
+    const std::string existing = directory + "/existing.log";
+    {
+        const int fd = open(existing.c_str(), O_WRONLY | O_CREAT, 0600);
+        Expect(fd >= 0, "fixture regular file is created");
+        close(fd);
+    }
+    {
+        TelemetryStream stream;
+        stream.setPath(existing);
+        stream.emit(EventLine(1), /*droppable=*/false);
+        Expect(stream.refusedOpens() == 1, "a regular file is refused once per open attempt");
+        Expect(FileSize(existing) == 0, "nothing is written to the refused regular file");
+        Expect(stream.queuedBytes() > 0, "the line waits in the bounded queue like any stalled destination");
+    }
+
+    // A missing path, FIFO-only mode: never created.
+    const std::string missing = directory + "/missing.log";
+    {
+        TelemetryStream stream;
+        stream.setPath(missing);
+        stream.emit(EventLine(2), /*droppable=*/false);
+        Expect(FileSize(missing) == -1, "a missing path is not created without O_CREAT");
+        Expect(stream.refusedOpens() == 0, "a missing path is an open failure, not a type refusal");
+    }
+
+    // The same regular file with the allow flag: written.
+    {
+        TelemetryStream stream;
+        stream.setPath(existing, /*allowRegularFile=*/true);
+        stream.emit(EventLine(3), /*droppable=*/false);
+        Expect(stream.refusedOpens() == 0, "an allowed regular file is not refused");
+        Expect(stream.queuedBytes() == 0, "the line is written to the allowed regular file");
+        Expect(FileSize(existing) == (off_t)(EventLine(3).size() + 1), "the file holds exactly the one line");
+    }
+
+    // The allow flag also creates a missing file, as the replay workflow needs.
+    {
+        TelemetryStream stream;
+        stream.setPath(missing, /*allowRegularFile=*/true);
+        stream.emit(EventLine(4), /*droppable=*/false);
+        Expect(FileSize(missing) == (off_t)(EventLine(4).size() + 1), "an allowed missing path is created and written");
+    }
+
+    // A FIFO is accepted in both modes.
+    const std::string fifo = directory + "/stream.fifo";
+    Expect(mkfifo(fifo.c_str(), 0600) == 0, "fixture FIFO is created");
+    {
+        const int reader = open(fifo.c_str(), O_RDWR | O_NONBLOCK);
+        TelemetryStream stream;
+        stream.setPath(fifo);
+        stream.emit(EventLine(5), /*droppable=*/false);
+        Expect(stream.refusedOpens() == 0, "a FIFO is never refused");
+        Expect(ReadAvailable(reader).find("\"n\":5,") != std::string::npos, "the FIFO receives the line in FIFO-only mode");
+        close(reader);
+    }
+
+    unlink(existing.c_str());
+    unlink(missing.c_str());
+    unlink(fifo.c_str());
+    rmdir(directory.c_str());
+}
+
 } // namespace
 
 int main() {
@@ -175,6 +259,7 @@ int main() {
     TestStalledReaderNeverBlocksAndLinesStayWhole();
     TestNoReaderDoesNotBlockOrCrash();
     TestReaderGoingAwayIsSurvivable();
+    TestRegularFileRefusedUnlessAllowed();
 
     if (failures != 0) {
         std::cerr << failures << " telemetry stream test(s) failed\n";

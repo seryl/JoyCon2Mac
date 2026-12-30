@@ -2,6 +2,7 @@
 
 #include <cerrno>
 #include <fcntl.h>
+#include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -15,9 +16,12 @@ TelemetryStream::~TelemetryStream() {
     close();
 }
 
-void TelemetryStream::setPath(const std::string& path) {
+void TelemetryStream::setPath(const std::string& path, bool allowRegularFile) {
     std::lock_guard<std::mutex> lock(mutex_);
+    closeDescriptorLocked();
     path_ = path;
+    allowRegularFile_ = allowRegularFile;
+    ownsReopen_ = true;
     lastOpenAttemptNs_ = 0;
 }
 
@@ -26,17 +30,63 @@ bool TelemetryStream::hasPath() {
     return !path_.empty();
 }
 
+void TelemetryStream::attachDescriptor(int fd) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    closeDescriptorLocked();
+    path_.clear();
+    ownsReopen_ = false;
+    if (fd < 0) return;
+    // The reader may stall at any time; write() must return EAGAIN rather
+    // than park the input path.
+    const int flags = ::fcntl(fd, F_GETFL, 0);
+    if (flags >= 0) {
+        (void)::fcntl(fd, F_SETFL, flags | O_NONBLOCK);
+    }
+    (void)::fcntl(fd, F_SETFD, FD_CLOEXEC);
+    fd_ = fd;
+}
+
+bool TelemetryStream::isOpen() {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return fd_ >= 0;
+}
+
+void TelemetryStream::closeDescriptorLocked() {
+    if (fd_ >= 0) {
+        ::close(fd_);
+        fd_ = -1;
+    }
+}
+
 bool TelemetryStream::openLocked() {
     if (fd_ >= 0) return true;
-    if (path_.empty()) return false;
+    if (!ownsReopen_ || path_.empty()) return false;
     const uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
     if (lastOpenAttemptNs_ != 0 && now - lastOpenAttemptNs_ < kReopenIntervalNs) return false;
     lastOpenAttemptNs_ = now;
     // O_NONBLOCK: opening a FIFO for writing fails with ENXIO instead of
     // hanging when no reader exists yet, and write() returns EAGAIN instead
     // of parking the calling thread when the pipe is full.
-    fd_ = ::open(path_.c_str(), O_WRONLY | O_APPEND | O_CREAT | O_NONBLOCK | O_CLOEXEC, 0600);
-    return fd_ >= 0;
+    // O_CREAT only when a regular file is an acceptable destination: without
+    // it a missing FIFO stays missing instead of silently becoming an
+    // ever-growing plain file.
+    int flags = O_WRONLY | O_APPEND | O_NONBLOCK | O_CLOEXEC;
+    if (allowRegularFile_) flags |= O_CREAT;
+    fd_ = ::open(path_.c_str(), flags, 0600);
+    if (fd_ < 0) return false;
+    struct stat info;
+    if (::fstat(fd_, &info) != 0) {
+        closeDescriptorLocked();
+        return false;
+    }
+    const bool acceptable = S_ISFIFO(info.st_mode) || S_ISSOCK(info.st_mode) ||
+                            (allowRegularFile_ && S_ISREG(info.st_mode));
+    if (!acceptable) {
+        closeDescriptorLocked();
+        refusedOpens_++;
+        return false;
+    }
+    return true;
 }
 
 void TelemetryStream::resetQueueLocked() {
@@ -54,9 +104,8 @@ void TelemetryStream::drainLocked() {
             if (errno == EINTR) continue;
             if (errno == EAGAIN || errno == EWOULDBLOCK) return;   // reader is behind
             // EPIPE and friends: the reader went away. Drop what we hold and
-            // let a later call try to reopen.
-            ::close(fd_);
-            fd_ = -1;
+            // let a later call try to reopen (path mode only).
+            closeDescriptorLocked();
             droppedLines_ += queue_.size();
             resetQueueLocked();
             return;
@@ -73,6 +122,11 @@ void TelemetryStream::drainLocked() {
 void TelemetryStream::emit(const std::string& line, bool droppable) {
     std::lock_guard<std::mutex> lock(mutex_);
     drainLocked();
+    // A descriptor-mode stream whose peer is gone cannot deliver anything.
+    if (!ownsReopen_ && fd_ < 0) {
+        droppedLines_++;
+        return;
+    }
     if (droppable && !queue_.empty()) {
         droppedLines_++;
         return;
@@ -103,10 +157,7 @@ void TelemetryStream::flush() {
 
 void TelemetryStream::close() {
     std::lock_guard<std::mutex> lock(mutex_);
-    if (fd_ >= 0) {
-        ::close(fd_);
-        fd_ = -1;
-    }
+    closeDescriptorLocked();
     resetQueueLocked();
 }
 
@@ -118,4 +169,9 @@ uint64_t TelemetryStream::droppedLines() {
 size_t TelemetryStream::queuedBytes() {
     std::lock_guard<std::mutex> lock(mutex_);
     return queueBytes_;
+}
+
+uint64_t TelemetryStream::refusedOpens() {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return refusedOpens_;
 }
