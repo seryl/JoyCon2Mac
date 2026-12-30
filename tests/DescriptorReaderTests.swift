@@ -17,7 +17,7 @@ private func check(_ ok: Bool, _ message: String) {
 
 private let fifoPath = NSTemporaryDirectory() + "descriptor-reader-\(getpid()).fifo"
 
-/// Same flags as DaemonBridge.prepareDaemonStream(at:).
+/// Same flags the app used for its daemon FIFO before the socket replaced it.
 private func openFifo() -> Int32 {
     unlink(fifoPath)
     precondition(mkfifo(fifoPath, 0o600) == 0)
@@ -148,12 +148,19 @@ struct DescriptorReaderTests {
             precondition(pipe(&ends) == 0)
             _ = fcntl(ends[0], F_SETFL, O_NONBLOCK)
             var bytes = 0
-            let reader = DescriptorReader(descriptor: ends[0], queue: queue) { bytes += $0.count }
+            var ends_: [Int32?] = []     // one entry per onEnd call; nil errno = end of file
+            let reader = DescriptorReader(descriptor: ends[0], queue: queue,
+                                          onData: { bytes += $0.count },
+                                          onEnd: { ends_.append($0) })
             _ = write(ends[1], "abc", 3)
             close(ends[1])
             usleep(200_000)
             check(queue.sync { bytes } == 3 && fcntl(ends[0], F_GETFD) == -1, "end of file closes the descriptor")
             check(!reader.hasUnreadData, "no unread data after end of file")
+            check(queue.sync { ends_ } == [nil], "end of file reports onEnd once with no errno (\(ends_))")
+            reader.cancel()
+            queue.sync {}
+            check(queue.sync { ends_.count } == 1, "cancel after end of file does not report again")
         }
 
         print(failures == 0 ? "PASS" : "\(failures) FAILED")

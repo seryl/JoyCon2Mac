@@ -271,9 +271,11 @@ enum GyroActivationBinding: String, CaseIterable, Identifiable {
 // explicitly recommend running data ingest on a background queue and
 // publishing to main via a throttled pipeline.
 //
-// The transport is now a named pipe: its reader wakes only when bytes arrive,
-// and consumed state never accumulates on disk. JSON parsing remains on a
-// serial background queue, state is coalesced at 30 Hz, and high-rate
+// The transport is now a Unix-domain socket the helper listens on: its
+// reader wakes only when bytes arrive, consumed state never accumulates on
+// disk, and the same connection carries commands back (see
+// DaemonSocketClient). JSON parsing remains on a serial background queue,
+// state is coalesced at 30 Hz, and high-rate
 // ControllerState publication is isolated in ControllerStore. Telemetry text
 // remains isolated in TelemetryStore.
 class DaemonBridge: ObservableObject {
@@ -320,12 +322,16 @@ class DaemonBridge: ObservableObject {
     private var lastIngestTime: [String: Date] = [:]
     private let controllerUpdateInterval: TimeInterval = 1.0 / 30.0
     private var shouldRestartAfterTermination = false
-    private var daemonStream: DescriptorReader?
-    private var daemonStreamPath: URL?
-    // Path the daemon polls for GUI → daemon commands (mouse-mode toggle etc).
-    // Stored as URL so we can append with NSFileHandle without re-resolving
-    // the Application Support directory each time.
-    private var daemonControlPath: URL?
+    /// Connection to the bundled helper's socket: events in, commands out.
+    /// Nil for the dev fallback, which reads stdout and has no control
+    /// channel, and whenever the helper is not running.
+    private var daemonSocket: DaemonSocketClient?
+    private var daemonSocketPath: URL?
+    /// Socket reconnects since the helper was launched. A helper that keeps
+    /// closing the connection while its process lives is restarted after
+    /// `maxSocketReconnectsPerLaunch` rather than reconnected forever.
+    private var daemonSocketReconnects = 0
+    private static let maxSocketReconnectsPerLaunch = 3
     // Diagnostic counters bumped on ingestQueue; snapshotted for logs.
     private var ingestPacketCountLeft: UInt64 = 0
     private var ingestPacketCountRight: UInt64 = 0
@@ -537,18 +543,16 @@ class DaemonBridge: ObservableObject {
                 create: true
             ).appendingPathComponent("JoyCon2Mac", isDirectory: true)
             try FileManager.default.createDirectory(at: supportDir, withIntermediateDirectories: true)
-            // State is a live IPC stream, not a durable log. Replacing the old
-            // append-only daemon.jsonl with a FIFO prevents controller frames
-            // from accumulating gigabytes on disk and lets dispatch wake us
-            // only when the daemon has data.
-            let streamPath = supportDir.appendingPathComponent("daemon.jsonl")
-            try prepareDaemonStream(at: streamPath)
-            // Control-channel file. GUI writes one JSON command per line,
-            // daemon polls. Truncate on start so stale commands from a
-            // previous session don't get re-applied.
-            let controlPath = supportDir.appendingPathComponent("control.jsonl")
-            try Data().write(to: controlPath, options: .atomic)
-            daemonControlPath = controlPath
+            // State is a live IPC stream, not a durable log. The helper
+            // listens on this socket (unlinking a stale file, binding,
+            // listening) and the app connects once it is running, so
+            // controller frames never accumulate on disk and dispatch wakes
+            // us only when the daemon has data. Commands travel back on the
+            // same connection; there is no control.jsonl to poll.
+            stopDaemonStream()
+            let socketPath = supportDir.appendingPathComponent("daemon.sock")
+            daemonSocketPath = socketPath
+            daemonSocketReconnects = 0
             // Detailed input tracing is intentionally opt-in. Stick and IMU
             // noise make change-triggered traces surprisingly write-heavy.
             let inputTraceEnabled = UserDefaults.standard.bool(forKey: "diagnostics.inputTrace")
@@ -571,8 +575,7 @@ class DaemonBridge: ObservableObject {
             configuration.createsNewApplicationInstance = true
             var arguments = [
                 "--json",
-                "--json-file", streamPath.path,
-                "--control-file", controlPath.path,
+                "--socket", socketPath.path,
                 // The daemon exits when this pid does, so it can't outlive
                 // the app after a quit, crash or force-quit.
                 "--parent-pid", String(ProcessInfo.processInfo.processIdentifier)
@@ -605,6 +608,9 @@ class DaemonBridge: ObservableObject {
                     if let app {
                         self.observeDaemonTermination(app: app, generation: generation)
                     }
+                    // The helper exists now; it needs a moment to bind, which
+                    // the client's retry schedule covers.
+                    self.connectDaemonSocket(generation: generation)
                 }
             }
             return true
@@ -613,6 +619,59 @@ class DaemonBridge: ObservableObject {
             TelemetryStore.shared.append("Failed to prepare daemon stream: \(error)")
             return false
         }
+    }
+
+    /// Opens a fresh connection to the helper's socket for `generation`,
+    /// replacing any previous one. Lines arrive on the ingest queue exactly
+    /// as they did from the FIFO.
+    private func connectDaemonSocket(generation: UInt64) {
+        guard let daemonSocketPath else { return }
+        daemonSocket?.close()
+        let client = DaemonSocketClient(path: daemonSocketPath.path, ingestQueue: ingestQueue) { [weak self] data in
+            guard let output = String(data: data, encoding: .utf8) else { return }
+            self?.parseDaemonOutputOnIngestQueue(output)
+        }
+        client.onConnected = {
+            TelemetryStore.shared.append("[daemon] socket connected", level: .debug)
+        }
+        client.onCommandDropped = { detail in
+            TelemetryStore.shared.append("[control] \(detail)", level: .warning)
+        }
+        client.onDisconnected = { [weak self, weak client] reason in
+            guard let self, generation == self.daemonGeneration, self.daemonSocket === client else { return }
+            self.handleDaemonSocketDisconnected(reason: reason, generation: generation)
+        }
+        daemonSocket = client
+        client.connect()
+    }
+
+    /// The daemon's end of the socket went away. If its process is still up
+    /// this is a connection problem, so reconnect (bounded per launch); if
+    /// the process is gone the termination observer owns recovery.
+    private func handleDaemonSocketDisconnected(reason: DaemonSocketClient.DisconnectReason, generation: UInt64) {
+        daemonSocket = nil
+        guard isDaemonRunning else { return }
+        guard let daemonApplication else {
+            // Already torn down by stopDaemon()/handleDaemonTerminated().
+            return
+        }
+        guard !daemonApplication.isTerminated else {
+            // isTerminated flipped; handleDaemonTerminated() is on its way.
+            TelemetryStore.shared.append("[daemon] socket \(reason); helper has exited", level: .warning)
+            return
+        }
+        ingestQueue.async { [weak self] in
+            self?.pendingOutput = ""
+        }
+        if daemonSocketReconnects < Self.maxSocketReconnectsPerLaunch {
+            daemonSocketReconnects += 1
+            TelemetryStore.shared.append(
+                "[daemon] socket \(reason); reconnecting (\(daemonSocketReconnects)/\(Self.maxSocketReconnectsPerLaunch))",
+                level: .warning)
+            connectDaemonSocket(generation: generation)
+            return
+        }
+        recoverDaemon(reason: "Daemon socket \(reason) and reconnecting did not help")
     }
 
     private var daemonTerminationObservation: NSKeyValueObservation?
@@ -706,46 +765,12 @@ class DaemonBridge: ObservableObject {
 
     // MARK: - Daemon event stream
 
-    private func prepareDaemonStream(at path: URL) throws {
-        stopDaemonStream()
-
-        let fileManager = FileManager.default
-        if fileManager.fileExists(atPath: path.path) {
-            try fileManager.removeItem(at: path)
-        }
-
-        guard Darwin.mkfifo(path.path, mode_t(0o600)) == 0 else {
-            throw NSError(
-                domain: NSPOSIXErrorDomain,
-                code: Int(errno),
-                userInfo: [NSLocalizedDescriptionKey: "Could not create daemon event pipe"]
-            )
-        }
-
-        // O_RDWR keeps the FIFO alive before LaunchServices starts the helper
-        // and prevents a transient EOF between daemon restarts. O_NONBLOCK
-        // guarantees setup cannot wait on a process that has not launched yet.
-        let descriptor = Darwin.open(path.path, O_RDWR | O_NONBLOCK)
-        guard descriptor >= 0 else {
-            let openError = errno
-            try? fileManager.removeItem(at: path)
-            throw NSError(
-                domain: NSPOSIXErrorDomain,
-                code: Int(openError),
-                userInfo: [NSLocalizedDescriptionKey: "Could not open daemon event pipe"]
-            )
-        }
-
-        daemonStreamPath = path
-        daemonStream = DescriptorReader(descriptor: descriptor, queue: ingestQueue) { [weak self] data in
-            guard let output = String(data: data, encoding: .utf8) else { return }
-            self?.parseDaemonOutputOnIngestQueue(output)
-        }
-    }
-
+    /// Closes the socket connection and the trace file. The socket file is
+    /// the daemon's: it is removed here only once the helper is gone, so a
+    /// live helper's listener is never unlinked from under it.
     private func stopDaemonStream() {
-        daemonStream?.cancel()
-        daemonStream = nil
+        daemonSocket?.close()
+        daemonSocket = nil
 
         let traceHandle = traceFileHandle
         traceFileHandle = nil
@@ -755,10 +780,11 @@ class DaemonBridge: ObservableObject {
         lastTraceLeftX = .min
         lastTraceLeftY = .min
 
-        if let path = daemonStreamPath {
+        let helperIsGone = daemonApplication.map(\.isTerminated) ?? true
+        if let path = daemonSocketPath, helperIsGone {
             try? FileManager.default.removeItem(at: path)
         }
-        daemonStreamPath = nil
+        daemonSocketPath = nil
 
         ingestQueue.async { [weak self] in
             self?.pendingOutput = ""
@@ -1565,10 +1591,10 @@ class DaemonBridge: ObservableObject {
         supervisionLock.unlock()
         guard age > 20, silence > 20 else { return }
 
-        // Unread bytes in the pipe mean the daemon is talking and this app is
-        // the one that is behind (App Nap, a busy main thread). Only an empty
-        // pipe plus silence means the daemon itself has stopped.
-        if daemonStream?.hasUnreadData == true { return }
+        // Unread bytes in the socket mean the daemon is talking and this app
+        // is the one that is behind (App Nap, a busy main thread). Only an
+        // empty socket plus silence means the daemon itself has stopped.
+        if daemonSocket?.hasUnreadData == true { return }
         recoverDaemon(reason: String(format: "Daemon sent nothing for %.0f seconds", silence))
     }
 
@@ -1658,30 +1684,21 @@ class DaemonBridge: ObservableObject {
         }
     }
 
-    /// Append one JSON command line to the control file. The daemon polls
-    /// the file at 10 Hz and applies each complete newline-terminated
-    /// object exactly once, so ordering is preserved and partial writes
-    /// aren't picked up until the newline is flushed.
+    /// Send one JSON command line to the helper over its socket. Commands
+    /// issued before the connection is up wait in the client (the newest 64)
+    /// and go out in order on connect, so settings sent at startup are not
+    /// lost. Ordering is the socket's. The dev fallback has no control
+    /// channel, so its commands are dropped with a note, as before.
     private func sendControlCommand(_ payload: [String: Any]) {
-        guard let daemonControlPath else {
+        guard let daemonSocket else {
             TelemetryStore.shared.append("[control] daemon not running; dropping command")
             return
         }
-        guard JSONSerialization.isValidJSONObject(payload),
-              let data = try? JSONSerialization.data(withJSONObject: payload, options: []),
-              var line = String(data: data, encoding: .utf8) else {
+        guard let line = DaemonSocketFraming.encodeLine(payload) else {
+            TelemetryStore.shared.append("[control] command is not JSON-encodable; dropping it", level: .warning)
             return
         }
-        line.append("\n")
-        guard let bytes = line.data(using: .utf8) else { return }
-        do {
-            let handle = try FileHandle(forWritingTo: daemonControlPath)
-            try handle.seekToEnd()
-            try handle.write(contentsOf: bytes)
-            try handle.close()
-        } catch {
-            TelemetryStore.shared.append("[control] write failed: \(error.localizedDescription)")
-        }
+        daemonSocket.send(line: line)
     }
 
     func setNFCScanning(_ scanning: Bool) {

@@ -64,6 +64,9 @@ struct DaemonSocket::Impl {
 
     std::string path;
     int listenFd = -1;
+    bool ownsNode = false;          // identity of the node bind() created
+    dev_t nodeDevice = 0;
+    ino_t nodeInode = 0;
     dispatch_source_t acceptSource = nullptr;
     LineHandler lineHandler;
     EventHandler eventHandler;
@@ -345,8 +348,17 @@ void DaemonSocket::Impl::stop() {
         listenFd = -1;
     }
     if (!path.empty()) {
-        (void)::unlink(path.c_str());
-        emitEvent("stopped path=" + path);
+        // Unlink only our own node. If a newer daemon already bound here,
+        // the path now names its socket and must stay.
+        struct stat current = {};
+        const bool stillOurs = ownsNode && ::stat(path.c_str(), &current) == 0
+            && current.st_dev == nodeDevice && current.st_ino == nodeInode;
+        if (stillOurs) {
+            (void)::unlink(path.c_str());
+            emitEvent("stopped path=" + path);
+        } else {
+            emitEvent("stopped path=" + path + " node left in place (not ours any more)");
+        }
         path.clear();
     }
 }
@@ -408,6 +420,11 @@ bool DaemonSocket::start(const std::string& path) {
         return false;
     }
     (void)::chmod(path.c_str(), 0600);
+    // Remember which node we created, so stop() never removes a listener a
+    // newer daemon has since bound at the same path (the app unlinks the
+    // node and relaunches the helper within a second of asking us to quit).
+    struct stat created = {};
+    const bool haveNode = ::stat(path.c_str(), &created) == 0;
 
     if (::listen(fd, kListenBacklog) != 0) {
         const int listenErrno = errno;
@@ -420,6 +437,9 @@ bool DaemonSocket::start(const std::string& path) {
     Impl* impl = impl_.get();
     impl->path = path;
     impl->listenFd = fd;
+    impl->ownsNode = haveNode;
+    impl->nodeDevice = created.st_dev;
+    impl->nodeInode = created.st_ino;
     impl->acceptSource = dispatch_source_create(DISPATCH_SOURCE_TYPE_READ, (uintptr_t)fd, 0,
                                                 dispatch_get_main_queue());
     dispatch_source_set_event_handler(impl->acceptSource, ^{ impl->acceptPending(); });

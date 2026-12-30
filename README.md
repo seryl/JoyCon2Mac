@@ -120,6 +120,7 @@ The version shown in Settings › About comes from the latest `vX.Y.Z` git tag (
 - NFC reading and writing of NTAG tags and Amiibo has only been tested with a simulated tag. Bank, transit and MIFARE Classic cards are identified but cannot be read. See [docs/nfc-protocol.md](docs/nfc-protocol.md).
 - True macOS trackpad multitouch gestures are not implemented. Mouse mode is a HID mouse with wheel scrolling, not a virtual trackpad.
 - The magnetometer only holds yaw after it has been calibrated, which needs the Joy-Con turned about more than one axis (a few seconds of ordinary aiming). Flat on a table, turning only about the vertical, it stays gyro-only. A magnet or a steel desk that changes the field strength is ignored for ten seconds, after which the field is learned again.
+- Stick centres come from the controller's factory calibration in SPI flash once it is connected; until that reply arrives (or if it fails) the daemon falls back to learning the centre from thirty still samples. The reply layout is taken from the Switch2-Controllers project and is checked against the `stickCalibration.reply` telemetry on first use.
 - The daemon keeps a standing Bluetooth connection request open for every Joy-Con it has streamed from, so a sleeping Joy-Con that remembers this Mac connects on the first button press without a scan having to catch it. If a Joy-Con still will not come back, it has forgotten the Mac: hold `SYNC` to re-enter pairing mode.
 
 ## Recommended Modes
@@ -189,6 +190,18 @@ Every push and pull request runs `.github/workflows/ci.yml` on a macOS runner: t
 - Xcode command line tools
 - CMake 3.20 or newer
 - Local driver-development machine with SIP/AMFI disabled for this unverified build
+
+## How the App Talks to the Daemon
+
+The app launches the daemon as a helper and the two speak newline-delimited JSON over a Unix socket at `~/Library/Application Support/JoyCon2Mac/daemon.sock`: the daemon listens, the app connects (retrying for up to five seconds), controller state and telemetry flow one way and control commands the other. End of file is how either side learns the other is gone. For development the daemon also accepts `--json-file <fifo or file>` and `--control-file <path>`, which the replay workflow uses:
+
+```bash
+build/bin/joycon2mac --json --socket /tmp/joycon.sock --no-gamepad
+# in another shell: nc -U /tmp/joycon.sock, then type
+# {"cmd":"replay","path":"tests/fixtures/capture-2026-12-29-buttons-rotation.txt","speed":1.0}
+```
+
+Every state line carries per-side latency figures (`procLatencyP50Ms`, `procLatencyP99Ms`, `deliveryAgeP50Ms`, `deliveryAgeP99Ms` and their maxima) and the 5-second heartbeat summarises them, so a latency claim can be checked against numbers rather than feel. The raw captures under `tests/fixtures/` are replayed through the decoder and tracker on every test run.
 
 ## Driver Access
 

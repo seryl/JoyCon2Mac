@@ -17,8 +17,13 @@ final class DescriptorReader {
     private let source: DispatchSourceRead
 
     /// Takes ownership of `descriptor`, which must be open with O_NONBLOCK.
-    /// `onData` runs on `queue`, which must be serial.
-    init(descriptor: Int32, queue: DispatchQueue, onData: @escaping (Data) -> Void) {
+    /// `onData` runs on `queue`, which must be serial. `onEnd` runs once on
+    /// `queue` when the reader stops on its own: end of file, or a read error
+    /// other than EAGAIN/EINTR (`nil` errno for end of file). It is not called
+    /// for `cancel()`, so a caller that tears the reader down hears nothing.
+    init(descriptor: Int32, queue: DispatchQueue,
+         onData: @escaping (Data) -> Void,
+         onEnd: ((_ readError: Int32?) -> Void)? = nil) {
         self.descriptor = descriptor
         let source = DispatchSource.makeReadSource(fileDescriptor: descriptor, queue: queue)
         self.source = source
@@ -34,8 +39,12 @@ final class DescriptorReader {
                 onData(Data(buffer[0..<count]))
             } else if count == 0 || (errno != EAGAIN && errno != EINTR) {
                 // End of file or a real error. Either would keep the source
-                // firing forever, so stop.
+                // firing forever, so stop. A cancel() that raced us wins:
+                // the source is already cancelled and the end is not ours.
+                let readError: Int32? = count == 0 ? nil : errno
+                guard !source.isCancelled else { return }
                 source.cancel()
+                onEnd?(readError)
             }
         }
         source.setCancelHandler {
