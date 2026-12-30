@@ -59,10 +59,30 @@ enum HeadingReferenceTests {
         p.play(8) { _ in pose(yaw: -177) }
         check(abs(p.shownYaw(pose(yaw: -177))) < 0.2, "recenters across the 180 degree wrap")
 
+        // Restated 2026-12-30: heading is the twist about world up, which is
+        // steady on the long edge (mouse mode's pose), so recentering works
+        // there like anywhere else. The old edge-based heading had no value
+        // there and this test asserted that it was left alone.
         p = Player()
         p.play(0.1) { _ in pose(yaw: 0, roll: 85) }
         p.play(8) { _ in pose(yaw: 8, roll: 85) }
-        check(abs(p.shownYaw(pose(yaw: 8, roll: 85)) - 8) < 0.01, "on its long edge it is left alone")
+        check(abs(p.shownYaw(pose(yaw: 8, roll: 85))) < 0.2, "on its long edge it recenters like anywhere else")
+
+        // Rolling through the long-edge stand must not jump the readout.
+        var previous = JoyConPose.angles(of: pose(yaw: 30, roll: 0)).yaw
+        var worstJump = 0.0
+        for step in 1...180 {
+            let yaw = JoyConPose.angles(of: pose(yaw: 30, roll: Double(step))).yaw
+            worstJump = max(worstJump, abs(yaw - previous))
+            previous = yaw
+        }
+        check(worstJump < 1.0, "yaw readout is continuous through the vertical roll (worst step \(worstJump))")
+
+        // Near face-down the heading is not trusted for recentering.
+        p = Player()
+        p.play(0.1) { _ in pose(yaw: 0, roll: 170) }
+        p.play(8) { _ in pose(yaw: 8, roll: 170) }
+        check(abs(p.shownYaw(pose(yaw: 8, roll: 170)) - 8) < 0.01, "face-down it is left alone")
 
         p = Player()
         p.play(1) { _ in pose(yaw: 0) }

@@ -27,13 +27,24 @@ enum JoyConPose {
                       yaw: heading(of: q) * degrees)
     }
 
-    /// Radians, left positive.
+    /// Radians, left positive: how far the pose is turned about world up.
+    ///
+    /// This is the twist of the swing-twist decomposition about Z. Every pose
+    /// is a tilt about some horizontal axis followed by a turn about up; the
+    /// turn is `2 * atan2(z, w)`. Flat, it equals the direction of the right
+    /// edge, which is what this used to read. Reading an edge has a pole where
+    /// that edge stands vertical, so the readout jumped on the long-edge stand
+    /// that mouse mode uses. The twist has its one pole at face-down flat,
+    /// where `w` and `z` both vanish, a pose nobody holds a controller in.
     static func heading(of q: simd_quatd) -> Double {
-        let right = q.act(SIMD3(1, 0, 0))
-        if hypot(right.x, right.y) > 0.01 { return atan2(right.y, right.x) }
-        // Standing on its long edge: the right edge has no heading, the top does.
-        let top = q.act(SIMD3(0, 1, 0))
-        return atan2(-top.x, top.y)
+        // q and -q are the same pose; doubling the half angle spans two turns,
+        // so bring the result back to one.
+        remainder(2 * atan2(q.vector.z, q.vector.w), 2 * .pi)
+    }
+
+    /// How far the pose is from the twist's pole: 1 face up, -1 face down.
+    static func faceUp(_ q: simd_quatd) -> Double {
+        q.act(SIMD3(0, 0, 1)).z
     }
 
     /// The same pose with `heading` treated as straight ahead. Tilt is kept,
@@ -60,8 +71,9 @@ final class HeadingReference {
     static let stillSeconds = 1.0                   // ...for this long to be still
     static let captureAngle = 15.0 * Double.pi / 180
     static let easeSeconds = 1.0
-    /// Below this the right edge is close to vertical and has no steady heading.
-    private static let minimumHorizontal = 0.3
+    /// Nearer face-down than this the heading is ill-conditioned (see
+    /// `JoyConPose.heading`), so it is not trusted for recentering.
+    private static let minimumFaceUp = -0.7
 
     private var zero: Double?
     private var anchor: (pose: simd_quatd, time: Double)?
@@ -99,9 +111,8 @@ final class HeadingReference {
             self.anchor = (q, time)
             return
         }
-        let right = q.act(SIMD3(1, 0, 0))
         guard time - anchor.time >= Self.stillSeconds,
-              hypot(right.x, right.y) >= Self.minimumHorizontal else { return }
+              JoyConPose.faceUp(q) >= Self.minimumFaceUp else { return }
         let offset = remainder(heading - zero, 2 * .pi)
         if abs(offset) <= Self.captureAngle {
             self.zero = zero + offset * (1 - exp(-step / Self.easeSeconds))
