@@ -132,6 +132,7 @@ set(HEADERS
     JoyCon2Mac/OrientationTracker.h
     JoyCon2Mac/DualSenseMotion.h
     JoyCon2Mac/DaemonSocket.h
+    JoyCon2Mac/LatencyStats.h
 )
 
 add_executable(joycon2mac ${SOURCES} ${HEADERS})
@@ -265,6 +266,14 @@ if(BUILD_TESTING)
         ${CMAKE_CURRENT_SOURCE_DIR}/Shared
     )
     add_test(NAME daemon_socket_tests COMMAND daemon_socket_tests)
+
+    add_executable(latency_stats_tests
+        tests/LatencyStatsTests.cpp
+    )
+    target_include_directories(latency_stats_tests PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/JoyCon2Mac
+    )
+    add_test(NAME latency_stats_tests COMMAND latency_stats_tests)
 endif()
 
 message(STATUS "Building JoyCon2Mac - Phases 1-5")
