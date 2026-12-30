@@ -357,6 +357,8 @@ static double g_replaySpeed = 1.0;
 // A 40 s capture of two controllers is ~400 KB; this is room for an hour.
 static const size_t kReplayMaxBytes = 64u * 1024u * 1024u;
 
+void onJoyConStatus(JoyConSide side, const char *status, const char *message, const char *name);
+
 static void stopReplay(const char *reason) {
     if (g_replayTimer) {
         dispatch_source_cancel(g_replayTimer);
@@ -364,6 +366,13 @@ static void stopReplay(const char *reason) {
     }
     if (!g_replayPackets.empty()) {
         emitDaemonEvent("replay", reason);
+        // The replayed controllers stop here. Say so, or the app keeps
+        // showing them as streaming for ever; a real Joy-Con, if one is
+        // connected, is left alone.
+        if (!g_bleManager || ![g_bleManager hasConnectedJoyCon]) {
+            onJoyConStatus(JoyConSide::Left, "disconnected", "Replay ended", "");
+            onJoyConStatus(JoyConSide::Right, "disconnected", "Replay ended", "");
+        }
     }
     g_replayPackets.clear();
     g_replayPackets.shrink_to_fit();

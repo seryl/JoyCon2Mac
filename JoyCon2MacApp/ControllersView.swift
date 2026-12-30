@@ -94,6 +94,7 @@ struct ControllerCard: View {
         case "connectFailed": return "Connect failed"
         case "writeFailed": return "Write failed"
         case "disconnected": return "Disconnected"
+        case "stale": return "No data"
         case "daemonStopped": return "Daemon stopped"
         default: return controller.isConnected ? "BLE Active" : "Offline"
         }
@@ -104,7 +105,7 @@ struct ControllerCard: View {
         case "ready": return .green
         case "streaming", "bleConnected", "servicesReady", "initializing", "connecting", "queued": return .blue
         case "commandTimeout": return .orange
-        case "connectFailed", "writeFailed", "disconnected", "daemonStopped": return .red
+        case "connectFailed", "writeFailed", "disconnected", "stale", "daemonStopped": return .red
         default: return controller.isConnected ? .green : .secondary
         }
     }

@@ -320,6 +320,13 @@ class DaemonBridge: ObservableObject {
     private var pendingOutput = ""
     // Per-controller rate limiter (accessed only on ingestQueue).
     private var lastIngestTime: [String: Date] = [:]
+    /// Uptime of the last state line per side (ingest queue). A controller
+    /// the daemon has not described for `controllerStaleSeconds` is shown as
+    /// gone even if no status line said so: a replay that ended, a daemon
+    /// that lost its packets, anything that stops the stream without a word.
+    /// A Joy-Con at rest still produces state at the display rate.
+    private var lastStateUptime: [String: TimeInterval] = [:]
+    private let controllerStaleSeconds: TimeInterval = 3.0
     private let controllerUpdateInterval: TimeInterval = 1.0 / 30.0
     private var shouldRestartAfterTermination = false
     /// Connection to the bundled helper's socket: events in, commands out.
@@ -842,6 +849,7 @@ class DaemonBridge: ObservableObject {
                 return
             }
             lastIngestTime[side] = now
+            lastStateUptime[side] = Self.uptimeNow()
             if side == "right" { ingestPacketCountRight &+= 1 } else { ingestPacketCountLeft &+= 1 }
         }
 
@@ -1575,11 +1583,43 @@ class DaemonBridge: ObservableObject {
         timer.tolerance = 1.0
         RunLoop.main.add(timer, forMode: .common)
         supervisionTimer = timer
+
+        let stale = Timer(timeInterval: 1.0, repeats: true) { [weak self] _ in
+            self?.markStaleControllers()
+        }
+        stale.tolerance = 0.25
+        RunLoop.main.add(stale, forMode: .common)
+        staleControllerTimer = stale
     }
 
     private func stopSupervisingDaemon() {
         supervisionTimer?.invalidate()
         supervisionTimer = nil
+        staleControllerTimer?.invalidate()
+        staleControllerTimer = nil
+    }
+
+    private var staleControllerTimer: Timer?
+
+    /// Runs on main once a second. A side shown as streaming whose last state
+    /// line is older than `controllerStaleSeconds` is marked disconnected.
+    private func markStaleControllers() {
+        guard !controllers.isEmpty else { return }
+        let now = Self.uptimeNow()
+        let lastSeen = ingestQueue.sync { lastStateUptime }
+        var updated = controllers
+        var changed = false
+        for index in updated.indices where updated[index].isConnected
+            && (updated[index].status == "streaming" || updated[index].status == "ready") {
+            let side = updated[index].side
+            guard let seen = lastSeen[side], now - seen > controllerStaleSeconds else { continue }
+            updated[index].isConnected = false
+            updated[index].status = "stale"
+            changed = true
+            TelemetryStore.shared.append("[\(side)] no state for \(Int(now - seen)) s; shown as disconnected",
+                                         level: .info)
+        }
+        if changed { controllers = updated }
     }
 
     private func checkDaemonLiveness() {
@@ -1860,7 +1900,7 @@ class DaemonBridge: ObservableObject {
         case "commandTimeout", "writeFailed": return 6
         case "streaming": return 7
         case "ready": return 8
-        case "connectFailed", "disconnected": return 100
+        case "connectFailed", "disconnected", "stale": return 100
         default: return 0
         }
     }
@@ -1869,7 +1909,8 @@ class DaemonBridge: ObservableObject {
         if ["connectFailed", "disconnected", "daemonStopped"].contains(incoming) {
             return true
         }
-        if current == "daemonStopped" {
+        // Anything the daemon says about a side we had given up on is news.
+        if current == "daemonStopped" || current == "stale" {
             return true
         }
         return statusRank(incoming) >= statusRank(current)
