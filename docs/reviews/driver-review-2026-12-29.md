@@ -2,6 +2,24 @@
 
 # JoyCon2Mac driver review
 
+## Status (2026-12-30)
+
+| Finding | Status |
+|---|---|
+| C1 any local process can open the user client | Opt-in fix: `DEXT_RESTRICT_CLIENTS=1 ./build_all.sh` (see README, Driver Access). Default unchanged. |
+| H1 DualSense tail zero (touchpad fingers down, empty battery) | Fixed in `VirtualJoyConDriver.cpp`: tail named, offsets asserted, contacts inactive, battery full. Type-checked, not yet run. |
+| M1 unsynchronized rumble global | Fixed: one atomic word with acquire/release and a CAS loop. |
+| M2 every dext error reopens the connection | Fixed: `DriverKitErrors.h` classifies; only dead-endpoint errors count. Test binary `driverkit_errors_tests`. |
+| M3 rumble polled at 60 Hz | Partly: the poll is skipped while no Joy-Con is connected. Push from the dext still to do. |
+| M4 fused-mode back-interpolation lag | Open; see the test pin noted in the finding. |
+| M5 SDL-only keepalive every 16.7 ms | Fixed: only after 50 ms without an accepted report. |
+| L1 descriptor per report | Open. |
+| L2 second user client shares state | Open (rumble state is now at least race-free). |
+| L3 TelemetryStream O_CREAT | Open; the standalone replay workflow relies on it for now. |
+| U3 no resend when SDL-only turns off | Fixed. |
+| U10 short packet posts a centred-stick report | Open. |
+| U11 shutdown does not flush the disconnect | Open. |
+
 Scope: read-only review of the Joy-Con 2 input path from CoreBluetooth notification to virtual HID report, covering `VirtualJoyConDriver/` (dext, 1660 lines read in full), `JoyCon2Mac/DriverKitClient.*`, `JoyCon2Mac/main.mm`, `JoyCon2Mac/TelemetryStream.*`, `JoyCon2Mac/DualSenseMotion.h`, `build_driver.sh`, the entitlements and plists, and the GUI launch path in `JoyCon2MacApp/DaemonBridge.swift`. Files under concurrent edit (`OrientationTracker.h`, `JoyConDecoder.*`, `BLEManager.*`, `MouseEmitter.mm`) were read for call sites only and their in-progress state is not assessed here. No files were modified. Line numbers were re-checked against the tree on 2026-12-29; where a lens note cited a drifted line, the corrected line is used below.
 
 No dext crash, memory-safety or data-corruption defect was found. One security exposure is filed at the top of the list.
