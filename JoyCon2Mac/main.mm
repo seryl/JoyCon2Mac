@@ -84,7 +84,29 @@ static BLEManager *g_bleManager = nil;
 static NSString *g_controlFilePath = nil;
 static unsigned long long g_controlFileOffset = 0;
 static dispatch_source_t g_controlFileTimer = nullptr;
-static dispatch_source_t g_rumblePollTimer = nullptr;
+// Timers, all on the main queue. Each one owns a single duty; the old shared
+// 60 Hz tick is gone, so an idle daemon wakes a few times a second at most.
+//   g_rumbleBackstopTimer  1 Hz    lossless backstop behind the driver's rumble push
+//                          60 Hz   while the driver has no push (older build, not connected)
+//   g_heartbeatTimer       5 s     driver-generation supervision + "heartbeat" line
+//   g_keepaliveTimer       50 ms   SDL-only keepalive; armed only while it has work
+//   g_telemetryFlushTimer  1 s     drains event lines the GUI was too slow to take
+static dispatch_source_t g_rumbleBackstopTimer = nullptr;
+static dispatch_source_t g_heartbeatTimer = nullptr;
+static dispatch_source_t g_keepaliveTimer = nullptr;
+static dispatch_source_t g_telemetryFlushTimer = nullptr;
+static const uint64_t kRumbleBackstopIntervalNanos = 1 * NSEC_PER_SEC;
+// Without the driver's push (an older driver, or no connection yet) the poll
+// is the only way rumble arrives, so it runs at the old 60 Hz instead.
+static const uint64_t kRumblePollIntervalNanos = 16666667ULL;
+static uint64_t g_rumbleBackstopCurrentNanos = 0;
+
+static uint64_t rumbleBackstopDesiredNanos() {
+    return (g_driverClient && g_driverClient.rumblePushActive) ? kRumbleBackstopIntervalNanos
+                                                               : kRumblePollIntervalNanos;
+}
+static const uint64_t kHeartbeatIntervalNanos = 5 * NSEC_PER_SEC;
+static const uint64_t kTelemetryFlushIntervalNanos = 1 * NSEC_PER_SEC;
 static uint32_t g_lastRumbleSequence = 0;
 static JoyConReportData g_lastGamepadReport = {};
 static bool g_haveLastGamepadReport = false;
@@ -93,15 +115,126 @@ static bool g_haveLastGamepadReport = false;
 // is sent even if nothing changed.
 static bool g_gamepadResendNeeded = true;
 static NSUInteger g_lastDriverGeneration = 0;
-static uint64_t g_heartbeatTicks = 0;
 // Uptime of the last gamepad or motion report the driver accepted.
 static CFTimeInterval g_lastDriverPostUptime = 0;
 // The SDL-only keepalive only fills gaps: a report that just went out, or is
 // about to at the packet rate, makes another one a duplicate of a stale sample.
+// The keepalive timer ticks at this same period, so a gap is filled within
+// one to two periods of the last accepted report (as before: 50-67 ms).
 static const CFTimeInterval kKeepaliveIdleSeconds = 0.05;
 
 static CFTimeInterval daemonUptimeNow() {
     return (CFTimeInterval)clock_gettime_nsec_np(CLOCK_UPTIME_RAW) / 1.0e9;
+}
+static void updateKeepaliveTimer();
+
+// Input packets shorter than this decode to zero-valued structs (centred
+// sticks, released triggers, 0x3C/0x3D triggers missing), so they are counted
+// and dropped before they can touch live state or reach the driver.
+static const size_t kMinInputPacketBytes = 0x3E;
+static uint64_t g_shortPacketCount = 0;
+static const uint64_t kShortPacketReportEvery = 600;
+
+// Latency instrumentation (review section 2, change 1). Two clock reads per
+// packet, fixed storage, percentiles only when a heartbeat or state line asks.
+//
+// `processing`  = host time after the last driver post returned minus host
+//                 time at onJoyConData entry. CoreBluetooth delivers on the
+//                 main queue, so entry is delivery.
+// `deliveryAge` = host arrival minus the arrival predicted from the packet's
+//                 own millisecond header (bytes 0..3) through a min-filtered
+//                 offset, the same idea as MouseEmitter's DeviceClock. The
+//                 least-delayed packet seen defines zero; every other packet
+//                 measures how much later than that it reached us, so the
+//                 distribution is the radio + host delivery jitter.
+struct LatencyWindow {
+    static const size_t kCapacity = 256;
+    double samplesMs[kCapacity];
+    size_t count = 0;   // <= kCapacity
+    size_t next = 0;    // ring cursor
+
+    void add(double ms) {
+        samplesMs[next] = ms;
+        next = (next + 1) % kCapacity;
+        if (count < kCapacity) count++;
+    }
+    // False until there is at least one sample. Sorts a stack copy, so the
+    // ring itself never moves and nothing is allocated.
+    bool percentiles(double &p50, double &p99, double &maximum) const {
+        if (count == 0) return false;
+        double scratch[kCapacity];
+        std::copy(samplesMs, samplesMs + count, scratch);
+        const size_t i50 = (count - 1) / 2;
+        const size_t i99 = std::min(count - 1, (count * 99) / 100);
+        std::nth_element(scratch, scratch + i50, scratch + count);
+        p50 = scratch[i50];
+        std::nth_element(scratch + i50, scratch + i99, scratch + count);
+        p99 = scratch[i99];
+        maximum = *std::max_element(scratch + i99, scratch + count);
+        return true;
+    }
+};
+
+struct DeliveryClock {
+    bool valid = false;
+    uint32_t lastDeviceMillis = 0;
+    double deviceSeconds = 0;   // unwrapped device time
+    double offset = 0;          // host seconds - device seconds, min-filtered
+};
+
+struct SideLatency {
+    LatencyWindow processing;
+    LatencyWindow deliveryAge;
+    DeliveryClock clock;
+};
+static SideLatency g_latencyLeft;
+static SideLatency g_latencyRight;
+
+static SideLatency &latencyForSide(JoyConSide side) {
+    return side == JoyConSide::Right ? g_latencyRight : g_latencyLeft;
+}
+
+// Returns false on the first packet after a (re)connect, when there is no
+// offset to measure against yet. The offset snaps down whenever a packet
+// arrives sooner than predicted and creeps up 20 us per packet so crystal
+// drift cannot pin it to a stale minimum (same constants as DeviceClock).
+static bool deliveryAgeMs(DeliveryClock &clock, uint32_t deviceMillis, double hostNow, double &ageMs) {
+    const int32_t deltaMillis = static_cast<int32_t>(deviceMillis - clock.lastDeviceMillis);
+    clock.lastDeviceMillis = deviceMillis;
+    if (!clock.valid || deltaMillis < 0 || deltaMillis > 5000) {
+        clock.valid = true;
+        clock.deviceSeconds = 0;
+        clock.offset = hostNow;
+        return false;
+    }
+    clock.deviceSeconds += deltaMillis / 1000.0;
+    clock.offset = std::min(clock.offset + 0.00002, hostNow - clock.deviceSeconds);
+    ageMs = (hostNow - (clock.deviceSeconds + clock.offset)) * 1000.0;
+    return true;
+}
+
+static uint32_t packetDeviceMillis(const std::vector<uint8_t>& buffer) {
+    if (buffer.size() < 4) return 0;
+    return (uint32_t)buffer[0] | ((uint32_t)buffer[1] << 8)
+         | ((uint32_t)buffer[2] << 16) | ((uint32_t)buffer[3] << 24);
+}
+
+// Appends " latency L: proc p50=.. p99=.. max=.. age p50=.. p99=.. max=.."
+// for one side, or nothing when that side has no samples yet.
+static int formatSideLatency(char *out, size_t capacity, JoyConSide side) {
+    const SideLatency &latency = latencyForSide(side);
+    double procP50 = 0, procP99 = 0, procMax = 0;
+    if (!latency.processing.percentiles(procP50, procP99, procMax)) return 0;
+    int written = snprintf(out, capacity, " latency %c: proc p50=%.2fms p99=%.2fms max=%.2fms",
+                           side == JoyConSide::Right ? 'R' : 'L', procP50, procP99, procMax);
+    if (written < 0 || (size_t)written >= capacity) return written < 0 ? 0 : (int)capacity - 1;
+    double ageP50 = 0, ageP99 = 0, ageMax = 0;
+    if (latency.deliveryAge.percentiles(ageP50, ageP99, ageMax)) {
+        const int more = snprintf(out + written, capacity - (size_t)written,
+                                  " age p50=%.1f p99=%.1f max=%.1f", ageP50, ageP99, ageMax);
+        if (more > 0) written = std::min((int)capacity - 1, written + more);
+    }
+    return written;
 }
 static bool g_findLeftActive = false;
 static bool g_findRightActive = false;
@@ -545,6 +678,9 @@ static void applySDLOnlyMode(bool enabled) {
         }
     }
 
+    // The keepalive has work only in SDL-only mode.
+    updateKeepaliveTimer();
+
     emitDaemonEvent("sdlOnlyMode", ok
         ? (enabled ? "applied=1" : "applied=0")
         : (enabled ? "failed=1" : "failed=0"));
@@ -859,6 +995,11 @@ static void applyControlCommand(NSDictionary *command) {
         ResetStickCalibration();
         g_gamepadResendNeeded = true;
         emitDaemonEvent("stickCalibration", "Recentering: leave both sticks untouched for a moment");
+        // Re-read the factory centre/range from each Joy-Con's flash as well;
+        // the result arrives through the stick calibration callback.
+        if (g_bleManager) {
+            [g_bleManager requestFactoryStickCalibration];
+        }
     } else if ([cmd isEqualToString:@"setAutoReconnect"]) {
         NSNumber *value = command[@"value"];
         if (![value isKindOfClass:[NSNumber class]] || !g_bleManager) return;
@@ -1002,31 +1143,48 @@ static void startControlFilePolling(NSString *path) {
     emitDaemonEvent("controlFile", [[NSString stringWithFormat:@"path=%@", path] UTF8String]);
 }
 
-static void pollRumbleReport() {
-    if (!g_driverClient || !g_bleManager) {
-        return;
-    }
-    // Nothing to forward rumble to: skip the sixty round trips a second.
-    if (![g_bleManager hasConnectedJoyCon]) {
-        return;
-    }
+// Shutdown state. `g_shutdownInProgress` is set the moment a shutdown is
+// asked for; `g_shutdownRequested` only once the Joy-Cons have been given
+// their chance to disconnect, and it is what main()'s run loop checks.
+static bool g_shutdownInProgress = false;
+static bool g_shutdownRequested = false;
 
-    JoyConRumbleReportData report = {};
-    if (![g_driverClient copyLatestRumbleReport:&report]) {
+// Forwards one rumble report from the driver to the Joy-Cons. Fed by the
+// driver's push callback the instant a game changes rumble, and by the 1 Hz
+// backstop poll; both go through here so the sequence dedupe is shared.
+static void forwardRumbleReport(const JoyConRumbleReportData &report) {
+    if (!g_bleManager || g_shutdownInProgress) {
         return;
     }
     if (report.sequence == g_lastRumbleSequence) {
         return;
     }
-
     g_lastRumbleSequence = report.sequence;
     [g_bleManager setRumbleLowFrequency:report.lowFrequency
                           highFrequency:report.highFrequency];
 }
 
-// Runs on the 60 Hz timer. Notices a driver connection that came up late or
-// was reopened, tells the GUI, and emits a heartbeat the GUI uses to tell a
-// live daemon from a hung one.
+// 1 Hz backstop behind the push: catches a change whose callback was lost
+// across a driver reconnect. Skipped while nothing is connected, so an idle
+// daemon makes no Mach round trips for rumble.
+static void pollRumbleReport() {
+    if (!g_driverClient || !g_bleManager) {
+        return;
+    }
+    if (![g_bleManager hasConnectedJoyCon]) {
+        return;
+    }
+    JoyConRumbleReportData report = {};
+    if (![g_driverClient copyLatestRumbleReport:&report]) {
+        return;
+    }
+    forwardRumbleReport(report);
+}
+
+// Runs on the 5 s heartbeat timer. Notices a driver connection that came up
+// late or was reopened, tells the GUI, and emits a heartbeat the GUI uses to
+// tell a live daemon from a hung one. The detail stays "packets=... driver=...
+// droppedLines=..." first; the GUI only keys on the status, not the detail.
 static void superviseDriverAndHeartbeat() {
     if (g_driverClient) {
         const NSUInteger generation = g_driverClient.connectionGeneration;
@@ -1040,14 +1198,38 @@ static void superviseDriverAndHeartbeat() {
         }
     }
 
-    if (++g_heartbeatTicks % 300 == 0) {   // every 5 s
-        const uint64_t dropped = g_jsonStream.droppedLines();
-        char detail[160];
-        snprintf(detail, sizeof(detail), "packets=%u driver=%d droppedLines=%llu",
-                 g_state.packetCount,
-                 (g_driverClient && g_driverClient.isRunning) ? 1 : 0,
-                 (unsigned long long)dropped);
-        emitDaemonEvent("heartbeat", detail);
+    const uint64_t dropped = g_jsonStream.droppedLines();
+    char detail[512];
+    int length = snprintf(detail, sizeof(detail),
+                          "packets=%u shortPackets=%llu driver=%d droppedLines=%llu",
+                          g_state.packetCount,
+                          (unsigned long long)g_shortPacketCount,
+                          (g_driverClient && g_driverClient.isRunning) ? 1 : 0,
+                          (unsigned long long)dropped);
+    if (length > 0 && (size_t)length < sizeof(detail)) {
+        length += formatSideLatency(detail + length, sizeof(detail) - (size_t)length, JoyConSide::Left);
+    }
+    if (length > 0 && (size_t)length < sizeof(detail)) {
+        formatSideLatency(detail + length, sizeof(detail) - (size_t)length, JoyConSide::Right);
+    }
+    emitDaemonEvent("heartbeat", detail);
+}
+
+static dispatch_source_t makeMainQueueTimer(uint64_t intervalNanos, uint64_t leewayNanos,
+                                            dispatch_block_t handler) {
+    dispatch_source_t timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0,
+                                                     dispatch_get_main_queue());
+    dispatch_source_set_timer(timer, dispatch_time(DISPATCH_TIME_NOW, (int64_t)intervalNanos),
+                              intervalNanos, leewayNanos);
+    dispatch_source_set_event_handler(timer, handler);
+    dispatch_resume(timer);
+    return timer;
+}
+
+static void cancelTimer(dispatch_source_t __strong &timer) {
+    if (timer) {
+        dispatch_source_cancel(timer);
+        timer = nullptr;
     }
 }
 
@@ -1099,25 +1281,70 @@ static void sendSDLOnlyKeepalive() {
     }
 }
 
-static void startRumblePolling() {
-    if (g_rumblePollTimer) {
+// The keepalive timer exists only while it can do anything: SDL-only mode is
+// on and there is a report to repeat. Called wherever one of those inputs
+// changes (mode switch, first gamepad report, shutdown); idempotent.
+static void updateKeepaliveTimer() {
+    const bool wanted = g_sdlOnlyMode && g_enableGamepad && g_driverClient
+                     && g_haveLastGamepadReport && !g_shutdownInProgress;
+    if (wanted == (g_keepaliveTimer != nullptr)) {
         return;
     }
-
-    dispatch_queue_t queue = dispatch_get_main_queue();
-    g_rumblePollTimer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, queue);
-    dispatch_source_set_timer(g_rumblePollTimer,
-                              dispatch_time(DISPATCH_TIME_NOW, 16666667ULL),
-                              16666667ULL,
-                              4000000ULL);
-    dispatch_source_set_event_handler(g_rumblePollTimer, ^{
-        pollRumbleReport();
+    if (!wanted) {
+        cancelTimer(g_keepaliveTimer);
+        return;
+    }
+    // Period = idle threshold, 10 ms leeway: a gap is filled 50-67 ms after
+    // the last accepted report, which is what the 60 Hz tick used to give.
+    g_keepaliveTimer = makeMainQueueTimer((uint64_t)(kKeepaliveIdleSeconds * NSEC_PER_SEC),
+                                          10 * NSEC_PER_MSEC, ^{
         sendSDLOnlyKeepalive();
-        superviseDriverAndHeartbeat();
-        // Push out any event lines that were queued while the GUI was behind.
-        flushJSONQueue();
     });
-    dispatch_resume(g_rumblePollTimer);
+}
+
+// Starts the duties that used to share one 60 Hz tick, each on its own
+// cadence (see the table next to the timer globals).
+static void startBackgroundTimers() {
+    if (g_driverClient) {
+        // Rumble push: the driver tells us the moment a game changes it.
+        [g_driverClient setRumbleCallback:^(struct JoyConRumbleReportData report) {
+            forwardRumbleReport(report);
+        }];
+    }
+    if (!g_rumbleBackstopTimer) {
+        g_rumbleBackstopCurrentNanos = rumbleBackstopDesiredNanos();
+        g_rumbleBackstopTimer = makeMainQueueTimer(g_rumbleBackstopCurrentNanos, g_rumbleBackstopCurrentNanos / 10, ^{
+            pollRumbleReport();
+            // Follow the driver: 1 Hz behind a working push, 60 Hz without one.
+            const uint64_t desired = rumbleBackstopDesiredNanos();
+            if (desired != g_rumbleBackstopCurrentNanos && g_rumbleBackstopTimer) {
+                g_rumbleBackstopCurrentNanos = desired;
+                dispatch_source_set_timer(g_rumbleBackstopTimer,
+                                          dispatch_time(DISPATCH_TIME_NOW, (int64_t)desired),
+                                          desired, desired / 10);
+            }
+        });
+    }
+    if (!g_heartbeatTimer) {
+        g_heartbeatTimer = makeMainQueueTimer(kHeartbeatIntervalNanos, 250 * NSEC_PER_MSEC, ^{
+            superviseDriverAndHeartbeat();
+        });
+    }
+    if (!g_telemetryFlushTimer && g_jsonFileRequested) {
+        // TelemetryStream drains on every emit; this only pushes out lines
+        // queued while the GUI was behind and nothing else was being emitted.
+        g_telemetryFlushTimer = makeMainQueueTimer(kTelemetryFlushIntervalNanos, 100 * NSEC_PER_MSEC, ^{
+            flushJSONQueue();
+        });
+    }
+    updateKeepaliveTimer();
+}
+
+static void stopBackgroundTimers() {
+    cancelTimer(g_rumbleBackstopTimer);
+    cancelTimer(g_heartbeatTimer);
+    cancelTimer(g_keepaliveTimer);
+    cancelTimer(g_telemetryFlushTimer);
 }
 
 void printControllerState() {
@@ -1258,6 +1485,14 @@ static void printJSONState(const std::vector<uint8_t>& buffer, JoyConSide side, 
         outputRightStick.y = g_lastGamepadReport.stickRY;
     }
 
+    // Latency over the last 256 packets of this side; zeros until measured.
+    // This runs after the driver posts, so it is off the input critical path.
+    const SideLatency &latency = latencyForSide(side);
+    double procP50 = 0, procP99 = 0, procMax = 0;
+    double ageP50 = 0, ageP99 = 0, ageMax = 0;
+    latency.processing.percentiles(procP50, procP99, procMax);
+    latency.deliveryAge.percentiles(ageP50, ageP99, ageMax);
+
     std::ostringstream out;
     out << "{"
         << "\"event\":\"state\","
@@ -1332,13 +1567,41 @@ static void printJSONState(const std::vector<uint8_t>& buffer, JoyConSide side, 
         << "\"gyroActiveSource\":\"" << gyroActiveSource << "\","
         << "\"gyroActivationSlot1\":\"" << gyroActivationSlot1 << "\","
         << "\"gyroActivationSlot2\":\"" << gyroActivationSlot2 << "\","
-        << "\"gyroActivationSlot3\":\"" << gyroActivationSlot3 << "\""
+        << "\"gyroActivationSlot3\":\"" << gyroActivationSlot3 << "\","
+        // Daemon processing time per packet (delivery to last driver post
+        // returned) and delivery age (lateness against the least-delayed
+        // packet, from the controller's own ms clock), ms, last 256 packets.
+        << "\"procLatencyP50Ms\":" << procP50 << ","
+        << "\"procLatencyP99Ms\":" << procP99 << ","
+        << "\"procLatencyMaxMs\":" << procMax << ","
+        << "\"deliveryAgeP50Ms\":" << ageP50 << ","
+        << "\"deliveryAgeP99Ms\":" << ageP99 << ","
+        << "\"deliveryAgeMaxMs\":" << ageMax
         << "}";
     emitJSONLine(out.str(), /*droppable=*/true);
 }
 
 void onJoyConData(const std::vector<uint8_t>& buffer, JoyConSide side) {
+    // Delivery stamp: CoreBluetooth (and the replay timer) call this on the
+    // main queue, so entry is when the packet reached the daemon.
+    const uint64_t entryNanos = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
     capturePacketIfActive(buffer, side);
+
+    // A short packet decodes to zeros; it must not become live state or a
+    // centred-stick report. Counted, reported sparsely, dropped. Replay
+    // fixtures are 63 bytes and pass.
+    if (buffer.size() < kMinInputPacketBytes) {
+        g_shortPacketCount++;
+        if (g_shortPacketCount == 1 || g_shortPacketCount % kShortPacketReportEvery == 0) {
+            char detail[96];
+            snprintf(detail, sizeof(detail), "side=%s bytes=%zu count=%llu",
+                     side == JoyConSide::Right ? "right" : "left",
+                     buffer.size(), (unsigned long long)g_shortPacketCount);
+            emitDaemonEvent("shortPacket", detail);
+        }
+        return;
+    }
+
     g_state.packetCount++;
     g_state.lastSide = side;
     g_state.isLeftJoyCon = (side == JoyConSide::Left);
@@ -1545,7 +1808,11 @@ void onJoyConData(const std::vector<uint8_t>& buffer, JoyConSide side) {
         report.triggerL = triggerLForReport;
         report.triggerR = triggerRForReport;
         g_lastGamepadReport = report;
-        g_haveLastGamepadReport = true;
+        if (!g_haveLastGamepadReport) {
+            g_haveLastGamepadReport = true;
+            // First report: the SDL-only keepalive now has something to repeat.
+            updateKeepaliveTimer();
+        }
 
         // Only send a new HID report when something actually changed.
         // Without this gate we fire ~132 reports/sec (66 Hz per side),
@@ -1638,7 +1905,20 @@ void onJoyConData(const std::vector<uint8_t>& buffer, JoyConSide side) {
                     (unsigned)report.triggerL, (unsigned)report.triggerR);
         }
     }
-    
+
+    // Every driver post of this packet (mouse/keyboard inside the emitter,
+    // gamepad, motion) has returned: record the processing time and the
+    // delivery age. Fixed ring buffers, no allocation.
+    {
+        const uint64_t postReturnNanos = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+        SideLatency &latency = latencyForSide(side);
+        latency.processing.add((double)(postReturnNanos - entryNanos) / 1.0e6);
+        double ageMs = 0;
+        if (deliveryAgeMs(latency.clock, packetDeviceMillis(buffer), (double)entryNanos / 1.0e9, ageMs)) {
+            latency.deliveryAge.add(ageMs);
+        }
+    }
+
     printJSONState(buffer, side, sideButtons);
 
     if (g_showDetailedOutput && g_state.packetCount % 60 == 0) {
@@ -1654,30 +1934,44 @@ void printUsage() {
     std::cout << "╚════════════════════════════════════════════════════════╝\n\n";
 }
 
-// Set on the main queue by the SIGTERM/SIGINT handler; main()'s run loop
-// checks it after every pass.
-static bool g_shutdownRequested = false;
 static pid_t g_parentPid = 0;
+// How long shutdown waits for the Joy-Cons to acknowledge the disconnect
+// before leaving anyway. CoreBluetooth delivers the rumble-off write and the
+// cancel over XPC, so returning from them is not the same as them being sent.
+static const NSTimeInterval kShutdownDisconnectTimeoutSeconds = 0.5;
 
-// Disconnects the Joy-Cons and the virtual gamepad, then lets main()'s run
-// loop exit. Runs on the main queue; safe to call more than once.
-static void requestShutdown(const char *reason) {
+// Second half of shutdown: runs on the main queue once the Joy-Cons have
+// disconnected (or the wait timed out), closes the virtual gamepad and lets
+// main()'s run loop exit. Idempotent.
+static void finishShutdown() {
     if (g_shutdownRequested) return;
-    std::cout << "\n[Daemon] Shutdown requested (" << reason << "). Disconnecting Joy-Cons...\n";
-    emitDaemonEvent("shutdownRequested", reason);
-    if (g_rumblePollTimer) {
-        dispatch_source_cancel(g_rumblePollTimer);
-        g_rumblePollTimer = nullptr;
-    }
-    if (g_bleManager) {
-        [g_bleManager setRumbleLowFrequency:0 highFrequency:0];
-        [g_bleManager disconnect];
-    }
     if (g_driverClient) {
         [g_driverClient stop];
     }
     g_shutdownRequested = true;
     CFRunLoopStop(CFRunLoopGetMain());
+}
+
+// Sends rumble-off and starts the orderly disconnect, then waits (bounded)
+// for the disconnect to be reported before stopping the run loop, so both
+// actually reach the air (review U11). Runs on the main queue; a second call
+// while the wait is in flight is a no-op.
+static void requestShutdown(const char *reason) {
+    if (g_shutdownInProgress || g_shutdownRequested) return;
+    g_shutdownInProgress = true;
+    std::cout << "\n[Daemon] Shutdown requested (" << reason << "). Disconnecting Joy-Cons...\n";
+    emitDaemonEvent("shutdownRequested", reason);
+    stopBackgroundTimers();
+    if (!g_bleManager) {
+        finishShutdown();
+        return;
+    }
+    [g_bleManager setRumbleLowFrequency:0 highFrequency:0];
+    [g_bleManager disconnectThenCall:^{
+        // Hop through the main queue so the flag main() polls is only ever
+        // written there, whichever thread the manager completes on.
+        dispatch_async(dispatch_get_main_queue(), ^{ finishShutdown(); });
+    } timeout:kShutdownDisconnectTimeoutSeconds];
 }
 
 static NSMutableArray *g_shutdownSources = nil;
@@ -1818,7 +2112,22 @@ int main(int argc, const char * argv[]) {
         [bleManager setStatusCallback:onJoyConStatus];
         [bleManager setTelemetryCallback:onJoyConTelemetry];
         [bleManager setNFCCallback:onJoyConNFCEvent];
-        startRumblePolling();
+        // Factory stick calibration read from each Joy-Con's flash: the
+        // decoder uses it as the centre/range for that side, and the GUI gets
+        // one line per side with the numbers.
+        [bleManager setStickCalibrationCallback:[](JoyConSide side, const StickFactoryCalibration &calibration) {
+            SetStickFactoryCalibration(side, calibration);
+            char detail[192];
+            snprintf(detail, sizeof(detail),
+                     "side=%s valid=%d centerX=%d centerY=%d minX=%d maxX=%d minY=%d maxY=%d",
+                     side == JoyConSide::Right ? "right" : "left",
+                     calibration.valid ? 1 : 0,
+                     calibration.centerX, calibration.centerY,
+                     calibration.minX, calibration.maxX,
+                     calibration.minY, calibration.maxY);
+            emitDaemonEvent("stickCalibration", detail);
+        }];
+        startBackgroundTimers();
         installShutdownHandler(SIGTERM);
         installShutdownHandler(SIGINT);
         watchParentProcess(g_parentPid);
@@ -1839,10 +2148,7 @@ int main(int argc, const char * argv[]) {
             }
         }
         
-        if (g_rumblePollTimer) {
-            dispatch_source_cancel(g_rumblePollTimer);
-            g_rumblePollTimer = nullptr;
-        }
+        stopBackgroundTimers();
         if (g_driverClient) {
             [g_driverClient stop];
         }
