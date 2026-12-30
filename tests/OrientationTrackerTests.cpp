@@ -237,6 +237,31 @@ void TestMagnetometerRefitsAfterTheFieldChanges() {
     Check(error < 6, "drift is bounded again after the refit", error);
 }
 
+void TestBytesThatAreNotAMagnetometerNeverCalibrate() {
+    // The wrong report offset: values that wander on their own, unrelated to
+    // how the controller is turned. Nothing may be steered by them.
+    OrientationTracker t;
+    const double dt = 0.03, h = 1e-4;
+    uint32_t seed = 12345;
+    auto noise = [&] { seed = seed * 1664525u + 1013904223u; return double(seed >> 16) / 65536.0 - 0.5; };
+    const int steps = static_cast<int>(60 / dt);
+    for (int i = 0; i <= steps; ++i) {
+        const double s = i * dt;
+        Quat d = Mul(Conj(Aiming(s - h)), Aiming(s + h));
+        if (d.w < 0) d = {-d.w, -d.x, -d.y, -d.z};
+        const double k = 2.0 / (2 * h) * 180.0 / M_PI;
+        const Vec up = Rotate(Conj(Aiming(s)), {0, 0, 1});
+        t.update(d.x * k, d.y * k, d.z * k, up.x, up.y, up.z, i ? dt : 0);
+        // A battery voltage, a counter and a status byte, say.
+        t.updateMagnetometer(3900 + 40 * std::sin(s / 7) + 30 * noise(), (i * 37) % 2000 - 1000,
+                             7 + 200 * noise(), i ? dt : 0);
+    }
+    Check(!t.magnetometerCalibrated(), "unrelated bytes do not calibrate", 0);
+    Check(!t.headingStabilized(), "unrelated bytes do not steer the heading", 0);
+    const double error = AngleBetween(Of(t), Aiming(steps * dt));
+    Check(error < 1, "gyro tracking is untouched by them", error);
+}
+
 void TestMagnetometerNeedsTurningToCalibrate() {
     // Flat on the table, turning about Z only, the field's vertical part and
     // the offset's cannot be told apart: no calibration, and the gyro-only
@@ -285,6 +310,7 @@ int main() {
     TestMagnetometerRemovesGyroDrift();
     TestMagnetometerIgnoresDisturbance();
     TestMagnetometerRefitsAfterTheFieldChanges();
+    TestBytesThatAreNotAMagnetometerNeverCalibrate();
     TestMagnetometerNeedsTurningToCalibrate();
     TestMagnetometerAtRestIsHarmless();
     TestMagnetometerBeforeTrackingIsIgnored();

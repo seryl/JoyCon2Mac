@@ -72,6 +72,16 @@ public:
     // it a wrong offset. If nothing has passed for this long the field really
     // has changed (another desk, another room): the fit starts over.
     static constexpr double kMagRefitSeconds = 10.0;
+    // The fit is only trusted while the samples actually follow the model:
+    // the running RMS of m - (R^T B + b) must stay below this fraction of the
+    // field strength. Bytes that are not a magnetometer at all (a wrong
+    // report offset, a sensor that is off) never pass, and the heading then
+    // stays gyro-only instead of being steered by noise.
+    static constexpr double kMagMaxResidual = 0.15;
+    static constexpr double kMagResidualSeconds = 5.0;
+    // ...and must have stayed there this long before the heading is touched,
+    // so a fit that looks right for an instant cannot turn it.
+    static constexpr double kMagSettleSeconds = 2.0;
     // How quickly the heading is pulled onto the magnetometer's. A zero-rate
     // error of e deg/s on the gyro leaves e times this much heading error.
     static constexpr double kMagHeadingTimeConstant = 1.0;   // seconds
@@ -206,6 +216,28 @@ public:
             magCalibrated_ = false;
             return;
         }
+        // Goodness of fit on this sample, averaged over the last few seconds.
+        {
+            double residual2 = 0;
+            for (int i = 0; i < 3; ++i) {
+                double predicted = b[i];
+                for (int k = 0; k < 3; ++k) predicted += R[k][i] * B[k];
+                residual2 += (m[i] - predicted) * (m[i] - predicted);
+            }
+            const double k = magResidualValid_ && dt > 0 ? 1.0 - std::exp(-dt / kMagResidualSeconds) : 1.0;
+            magResidual2_ += (residual2 - magResidual2_) * k;
+            magResidualValid_ = true;
+        }
+        if (std::sqrt(magResidual2_) > kMagMaxResidual * strength) {
+            magCalibrated_ = false;
+            magGoodSeconds_ = 0;
+            return;
+        }
+        magGoodSeconds_ += dt > 0 ? dt : 0;
+        if (magGoodSeconds_ < kMagSettleSeconds) {
+            magCalibrated_ = false;
+            return;
+        }
         magCalibrated_ = true;
         // The world frame's heading zero is wherever the Joy-Con pointed
         // first, so the field's horizontal direction is fixed the first time
@@ -313,6 +345,9 @@ private:
         }
         magCalibrated_ = false;
         magRejectedSeconds_ = 0;
+        magResidual2_ = 0;
+        magResidualValid_ = false;
+        magGoodSeconds_ = 0;
     }
 
     // Body-to-world rotation matrix of the current quaternion.
@@ -379,6 +414,9 @@ private:
     double magSumRM_[3] = {};
     double magField_[3] = {};    // B, world frame, raw counts
     double magOffset_[3] = {};   // b, body frame, raw counts
+    double magResidual2_ = 0;          // running mean squared fit residual
+    bool magResidualValid_ = false;
+    double magGoodSeconds_ = 0;        // consecutive time the fit has been good
     double magRejectedSeconds_ = 0;    // consecutive time with every sample refused
     double magReferenceHeading_ = 0;   // of B, radians, fixed at first calibration
     bool magReferenceSet_ = false;
