@@ -88,6 +88,22 @@ uint32_t ExtractButtonState(const std::vector<uint8_t>& buffer, JoyConSide side)
 // Joystick decoding
 StickData DecodeJoystick(const std::vector<uint8_t>& buffer, JoyConSide side, JoyConOrientation orientation);
 
+// Factory stick calibration read from the controller's SPI flash (see
+// BLEManager requestFactoryStickCalibration). Centre and range in the raw
+// 12-bit units DecodeJoystick unpacks. Replaces the learned centre for that
+// side; the learned centre stays the fallback when it is not valid.
+struct StickFactoryCalibration {
+    int centerX = 2048;
+    int centerY = 2048;
+    int minX = 2048 - 900;
+    int maxX = 2048 + 900;
+    int minY = 2048 - 900;
+    int maxY = 2048 + 900;
+    bool valid = false;
+};
+void SetStickFactoryCalibration(JoyConSide side, const StickFactoryCalibration& calibration);
+StickFactoryCalibration GetStickFactoryCalibration(JoyConSide side);
+
 // Stick tuning. `deadzone` is a fraction of full travel (clamped 0...0.5);
 // `sensitivity` multiplies the built-in gain (clamped 0.25...3, 1 = default).
 void SetStickTuning(float deadzone, float sensitivity);

@@ -140,6 +140,69 @@ void TestStickTuningAndRecalibration() {
     Expect(DecodeLeft(2048 + 600, 2048).x > 0, "output resumes after recentring");
 }
 
+StickFactoryCalibration FactoryCalibration(int centerX, int centerY, bool valid) {
+    StickFactoryCalibration calibration;
+    calibration.centerX = centerX;
+    calibration.centerY = centerY;
+    calibration.minX = centerX - 900;
+    calibration.maxX = centerX + 900;
+    calibration.minY = centerY - 900;
+    calibration.maxY = centerY + 900;
+    calibration.valid = valid;
+    return calibration;
+}
+
+void TestFactoryStickCalibration() {
+    SetStickTuning(0.08f, 1.0f);
+    // DecodeJoystick keeps the learned centre in static state; start clean so
+    // nothing from the earlier tests is in play. The reset flag is consumed
+    // by the first decode below.
+    ResetStickCalibration();
+    Expect(!GetStickFactoryCalibration(JoyConSide::Left).valid, "no factory calibration by default");
+
+    // An off-centre factory value, so a test that still used 2048 would fail.
+    SetStickFactoryCalibration(JoyConSide::Left, FactoryCalibration(1900, 2200, true));
+    Expect(GetStickFactoryCalibration(JoyConSide::Left).valid, "a valid factory calibration is stored");
+    Expect(GetStickFactoryCalibration(JoyConSide::Left).centerX == 1900, "factory centre X round-trips");
+    Expect(!GetStickFactoryCalibration(JoyConSide::Right).valid, "the other side is untouched");
+
+    // The very first decode: no 30-sample settling with factory values.
+    const StickData fullX = DecodeLeft(1900 + 900, 2200);
+    Expect(fullX.x >= 32000, "factory max X is full positive deflection on the first sample");
+    Expect(fullX.y == 0, "Y at its factory centre is zero");
+    const StickData centred = DecodeLeft(1900, 2200);
+    Expect(centred.x == 0 && centred.y == 0, "raw at the factory centre is (0,0)");
+    Expect(DecodeLeft(1900 - 900, 2200).x <= -32000, "factory min X is full negative deflection");
+    Expect(DecodeLeft(1900, 2200 + 900).y <= -32000, "factory max Y is full deflection (Y is inverted on output)");
+    Expect(DecodeLeft(1900 + 2000, 2200).x >= 32000, "beyond the factory range is clamped to full tilt");
+    // Past the deadzone but well short of the range: partial output.
+    const StickData partial = DecodeLeft(1900 + 450, 2200);
+    Expect(partial.x > 0 && partial.x < 32000, "half the factory range is a partial deflection");
+
+    // A range that does not bracket its centre is refused.
+    StickFactoryCalibration inverted = FactoryCalibration(2048, 2048, true);
+    inverted.minX = 2048 + 10;
+    SetStickFactoryCalibration(JoyConSide::Left, inverted);
+    Expect(!GetStickFactoryCalibration(JoyConSide::Left).valid, "a range not bracketing the centre is stored as invalid");
+
+    // Invalid factory values: the learned path, output zero until centred.
+    ResetStickCalibration();
+    SetStickFactoryCalibration(JoyConSide::Left, FactoryCalibration(1900, 2200, false));
+    Expect(DecodeLeft(2048 + 900, 2048).x == 0, "invalid factory calibration falls back to the learned centre");
+    CenterLeftStick();
+    Expect(DecodeLeft(2048 + 900, 2048).x > 0, "learned path works once the stick has sat still");
+
+    // Reset drops the factory values too.
+    SetStickFactoryCalibration(JoyConSide::Left, FactoryCalibration(1900, 2200, true));
+    Expect(DecodeLeft(1900 + 900, 2200).x >= 32000, "factory calibration is back in use");
+    ResetStickCalibration();
+    Expect(!GetStickFactoryCalibration(JoyConSide::Left).valid, "ResetStickCalibration clears the factory calibration");
+    Expect(DecodeLeft(1900 + 900, 2200).x == 0, "after reset nothing is reported until the stick is recentred");
+
+    // Leave the decoder as the other tests expect it.
+    ResetStickCalibration();
+}
+
 void TestGyroScale() {
     // 16384 counts is half of the +/-2000 deg/s range.
     std::vector<uint8_t> report(0x40, 0);
@@ -181,6 +244,7 @@ int main() {
     TestBatteryPercentageAnchors();
     TestTruncatedReportIsInvalid();
     TestStickTuningAndRecalibration();
+    TestFactoryStickCalibration();
     TestGyroScale();
 
     if (failures != 0) {

@@ -69,6 +69,9 @@ static NSString *const UUID_RESPONSE = @"c765a961-d9d8-4d36-a20a-5315b111836a";
 @interface BLEManager ()
 - (void)schedulePairingPersistenceForContext:(JoyConPeripheralContext *)context delay:(NSTimeInterval)delay;
 - (void)sendPairingPersistenceCommandsToContext:(JoyConPeripheralContext *)context;
+- (void)requestFactoryStickCalibrationForContext:(JoyConPeripheralContext *)context;
+- (void)handleFactoryStickCalibrationReply:(NSData *)data forContext:(JoyConPeripheralContext *)context;
+- (void)fireDisconnectCompletionForGeneration:(NSUInteger)generation reason:(const char *)reason;
 @end
 
 static uint16_t JoyConRumbleAmplitude10Bit(uint8_t amplitude) {
@@ -126,6 +129,47 @@ static const NSUInteger kMaxKnownJoyCons = 4;
 // how long before it is armed again.
 static const NSTimeInterval kStandbyRearmSeconds = 5.0;
 
+// Factory stick calibration, read from SPI flash the way Switch2-Controllers
+// does: 0x18 bytes at offset 0x603D0. The reply echoes the length (LE16 at
+// 6) and the offset (LE32 at 8), which is how it is told apart from any other
+// 0x21 0x01 response. Centres are LE16 inside the payload; the range is not
+// in that block, so +/-900 counts around the centre is used, as that project
+// does. The layout is taken from that project and has not been checked here.
+static const uint8_t kFactoryStickCalibrationCommand[16] = {
+    0x21, 0x01, 0x00, 0x10, 0x00, 0x18, 0x00, 0x00,
+    0xD0, 0x3D, 0x06, 0x00, 0x00, 0x00, 0x00, 0x00
+};
+static const uint16_t kFactoryStickCalibrationSPILength = 0x0018;
+static const uint32_t kFactoryStickCalibrationSPIOffset = 0x000603D0;
+static const NSUInteger kFactoryStickCalibrationReplyMinLength = 32;
+static const NSUInteger kFactoryStickCalibrationLeftXOffset = 12;
+static const NSUInteger kFactoryStickCalibrationLeftYOffset = 14;
+static const NSUInteger kFactoryStickCalibrationRightXOffset = 21;
+static const NSUInteger kFactoryStickCalibrationRightYOffset = 23;
+static const int kFactoryStickCalibrationHalfRange = 900;
+static const int kFactoryStickCalibrationMinCenter = 1000;
+static const int kFactoryStickCalibrationMaxCenter = 3100;
+
+static uint16_t BLEReadLE16(const uint8_t *bytes, NSUInteger length, NSUInteger offset) {
+    if (!bytes || offset + 2 > length) return 0;
+    return (uint16_t)(bytes[offset] | (bytes[offset + 1] << 8));
+}
+
+static uint32_t BLEReadLE32(const uint8_t *bytes, NSUInteger length, NSUInteger offset) {
+    if (!bytes || offset + 4 > length) return 0;
+    return (uint32_t)bytes[offset] | ((uint32_t)bytes[offset + 1] << 8) |
+           ((uint32_t)bytes[offset + 2] << 16) | ((uint32_t)bytes[offset + 3] << 24);
+}
+
+// Header match only; a reply can match here and still be too short to decode.
+static BOOL BLEIsFactoryStickCalibrationReply(NSData *data) {
+    if (!data || data.length < 12) return NO;
+    const uint8_t *bytes = (const uint8_t *)data.bytes;
+    return bytes[0] == 0x21 && bytes[1] == 0x01 &&
+           BLEReadLE16(bytes, data.length, 6) == kFactoryStickCalibrationSPILength &&
+           BLEReadLE32(bytes, data.length, 8) == kFactoryStickCalibrationSPIOffset;
+}
+
 static CFTimeInterval BLEReconnectBackoffSeconds(NSInteger failedAttempts) {
     if (failedAttempts <= 0) return 0;
     return MIN(30.0, 2.0 * pow(2.0, (double)MIN(failedAttempts - 1, (NSInteger)4)));
@@ -136,7 +180,14 @@ static CFTimeInterval BLEReconnectBackoffSeconds(NSInteger failedAttempts) {
     JoyConStatusCallback _statusCallback;
     JoyConTelemetryCallback _telemetryCallback;
     JoyConNFCCallback _nfcCallback;
+    JoyConStickCalibrationCallback _stickCalibrationCallback;
     BOOL _nfcWanted;  // scan whenever the right Joy-Con is ready
+    // disconnectThenCall:timeout: in progress. The completion is called once,
+    // when the awaiting set drains through teardownPeripheralID or when the
+    // timeout fires; the generation lets a stale timeout recognise itself.
+    void (^_disconnectCompletion)(void);
+    NSMutableSet<NSString *> *_disconnectAwaitingPeripheralIDs;
+    NSUInteger _disconnectGeneration;
     NSMutableDictionary<NSString *, JoyConPeripheralContext *> *_contextsByPeripheralID;
     NSMutableDictionary<NSString *, NSNumber *> *_sideByPeripheralID;
     NSMutableDictionary<NSString *, NSNumber *> *_reconnectAttemptsByPeripheralID;
@@ -547,6 +598,17 @@ static void BLESystemPowerCallback(void *refcon, io_service_t service, natural_t
         [self startNextQueuedInitializationIfPossible];
     }
 
+    // disconnectThenCall:timeout: is waiting for this link, among others.
+    if (_disconnectCompletion && [_disconnectAwaitingPeripheralIDs containsObject:peripheralID]) {
+        [_disconnectAwaitingPeripheralIDs removeObject:peripheralID];
+        if (_disconnectAwaitingPeripheralIDs.count == 0) {
+            const NSUInteger generation = _disconnectGeneration;
+            dispatch_async(dispatch_get_main_queue(), ^{
+                [self fireDisconnectCompletionForGeneration:generation reason:"all disconnected"];
+            });
+        }
+    }
+
     // Straight back to a standing request, so the next button press on this
     // controller connects it whether or not a scan happens to be running.
     if (!_isShuttingDown) {
@@ -595,6 +657,10 @@ static void BLESystemPowerCallback(void *refcon, io_service_t service, natural_t
 
 - (void)setNFCCallback:(JoyConNFCCallback)callback {
     _nfcCallback = callback;
+}
+
+- (void)setStickCalibrationCallback:(JoyConStickCalibrationCallback)callback {
+    _stickCalibrationCallback = callback;
 }
 
 - (void)emitStatus:(const char *)status message:(const char *)message forContext:(JoyConPeripheralContext *)context {
@@ -710,6 +776,68 @@ static void BLESystemPowerCallback(void *refcon, io_service_t service, natural_t
     [_pendingSideWasInferredByID removeAllObjects];
     [_pendingInitializationPeripheralIDs removeAllObjects];
     _startupOwnerPeripheralID = nil;
+}
+
+- (void)disconnectThenCall:(void (^)(void))completion timeout:(NSTimeInterval)timeout {
+    // A newer request supersedes one still waiting; the earlier caller still
+    // gets its single call, now, rather than never.
+    if (_disconnectCompletion) {
+        void (^superseded)(void) = _disconnectCompletion;
+        _disconnectCompletion = nil;
+        _disconnectAwaitingPeripheralIDs = nil;
+        dispatch_async(dispatch_get_main_queue(), superseded);
+    }
+    _disconnectGeneration += 1;
+    const NSUInteger generation = _disconnectGeneration;
+
+    // Only a link CoreBluetooth still holds will report didDisconnectPeripheral.
+    NSMutableSet<NSString *> *awaiting = [NSMutableSet set];
+    for (NSString *peripheralID in _contextsByPeripheralID) {
+        JoyConPeripheralContext *context = _contextsByPeripheralID[peripheralID];
+        if (context.peripheral.state != CBPeripheralStateDisconnected) {
+            [awaiting addObject:peripheralID];
+        }
+    }
+    _disconnectCompletion = [completion copy];
+    _disconnectAwaitingPeripheralIDs = awaiting;
+
+    [self disconnect];
+
+    if (_disconnectAwaitingPeripheralIDs.count == 0) {
+        [self emitTelemetry:"daemon.disconnectWait" detail:@"nothing connected" side:JoyConSide::Left name:nil];
+        dispatch_async(dispatch_get_main_queue(), ^{
+            [self fireDisconnectCompletionForGeneration:generation reason:"nothing connected"];
+        });
+        return;
+    }
+
+    [self emitTelemetry:"daemon.disconnectWait"
+                 detail:[NSString stringWithFormat:@"awaiting=%lu timeout=%.2fs",
+                         (unsigned long)_disconnectAwaitingPeripheralIDs.count, timeout]
+                   side:JoyConSide::Left
+                   name:nil];
+    __weak BLEManager *weakSelf = self;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(MAX(timeout, 0.0) * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{
+        [weakSelf fireDisconnectCompletionForGeneration:generation reason:"timeout"];
+    });
+}
+
+// Calls the pending disconnect completion exactly once. A generation that is
+// not current belongs to a superseded request whose completion already ran.
+- (void)fireDisconnectCompletionForGeneration:(NSUInteger)generation reason:(const char *)reason {
+    if (generation != _disconnectGeneration || !_disconnectCompletion) {
+        return;
+    }
+    void (^completion)(void) = _disconnectCompletion;
+    _disconnectCompletion = nil;
+    const NSUInteger stillAwaiting = _disconnectAwaitingPeripheralIDs.count;
+    _disconnectAwaitingPeripheralIDs = nil;
+    [self emitTelemetry:"daemon.disconnectDone"
+                 detail:[NSString stringWithFormat:@"reason=%s stillConnected=%lu", reason, (unsigned long)stillAwaiting]
+                   side:JoyConSide::Left
+                   name:nil];
+    completion();
 }
 
 - (NSString *)keyForPeripheral:(CBPeripheral *)peripheral {
@@ -1097,6 +1225,9 @@ waitsForProtocolResponse:(BOOL)waitsForProtocolResponse
             [self emitStatus:"ready" message:"Device ready" forContext:context];
             [self releaseStartupSlotForContext:context];
             [self schedulePairingPersistenceForContext:context delay:1.25];
+            // One short read; it is normally answered before the pairing
+            // persistence delay is up, and that path defers if it is not.
+            [self requestFactoryStickCalibrationForContext:context];
             if (_nfcWanted && context.side == JoyConSide::Right) [self startNFCScanning];
         }
         return;
@@ -1525,6 +1656,88 @@ waitsForProtocolResponse:NO
     [self enqueueCommand:[pairingManager generateMACBindingStep2] label:@"save MAC step 2" toContext:context];
     [self enqueueCommand:[pairingManager generateMACBindingStep3] label:@"save MAC step 3" toContext:context];
     [self enqueueCommand:[pairingManager generateMACBindingStep4] label:@"save MAC step 4" toContext:context];
+}
+
+#pragma mark - Factory stick calibration
+
+- (void)requestFactoryStickCalibration {
+    for (JoyConPeripheralContext *context in _contextsByPeripheralID.allValues) {
+        [self requestFactoryStickCalibrationForContext:context];
+    }
+}
+
+- (void)requestFactoryStickCalibrationForContext:(JoyConPeripheralContext *)context {
+    if (!context ||
+        !context.isInitialized ||
+        !context.commandCharacteristic ||
+        context.peripheral.state != CBPeripheralStateConnected) {
+        return;
+    }
+    [self emitTelemetry:"stickCalibration.request"
+                 detail:[NSString stringWithFormat:@"SPI read length=0x%02X offset=0x%06X",
+                         (unsigned)kFactoryStickCalibrationSPILength, (unsigned)kFactoryStickCalibrationSPIOffset]
+             forContext:context];
+    [self enqueueCommand:[NSData dataWithBytes:kFactoryStickCalibrationCommand length:sizeof(kFactoryStickCalibrationCommand)]
+                   label:@"read factory stick calibration"
+waitsForProtocolResponse:YES
+               toContext:context];
+}
+
+// Decodes a reply that passed BLEIsFactoryStickCalibrationReply. Every read
+// is bounds-checked against the actual length; anything that does not decode
+// is reported as valid=false so the learned centre stays in use.
+- (void)handleFactoryStickCalibrationReply:(NSData *)data forContext:(JoyConPeripheralContext *)context {
+    [self emitTelemetry:"stickCalibration.reply" detail:[self hexStringForData:data maxBytes:48] forContext:context];
+
+    const JoyConSide side = context.side;
+    const BOOL isLeft = side == JoyConSide::Left;
+    const uint8_t *bytes = (const uint8_t *)data.bytes;
+    const NSUInteger length = data.length;
+    const NSUInteger xOffset = isLeft ? kFactoryStickCalibrationLeftXOffset : kFactoryStickCalibrationRightXOffset;
+    const NSUInteger yOffset = isLeft ? kFactoryStickCalibrationLeftYOffset : kFactoryStickCalibrationRightYOffset;
+
+    StickFactoryCalibration calibration;  // valid=false until proven otherwise
+    NSString *failure = nil;
+    if (length < kFactoryStickCalibrationReplyMinLength || yOffset + 2 > length) {
+        failure = [NSString stringWithFormat:@"short reply length=%lu", (unsigned long)length];
+    } else {
+        const int centerX = BLEReadLE16(bytes, length, xOffset);
+        const int centerY = BLEReadLE16(bytes, length, yOffset);
+        if (centerX < kFactoryStickCalibrationMinCenter || centerX > kFactoryStickCalibrationMaxCenter ||
+            centerY < kFactoryStickCalibrationMinCenter || centerY > kFactoryStickCalibrationMaxCenter) {
+            failure = [NSString stringWithFormat:@"centre out of range centerX=%d centerY=%d", centerX, centerY];
+        } else {
+            calibration.centerX = centerX;
+            calibration.centerY = centerY;
+            calibration.minX = centerX - kFactoryStickCalibrationHalfRange;
+            calibration.maxX = centerX + kFactoryStickCalibrationHalfRange;
+            calibration.minY = centerY - kFactoryStickCalibrationHalfRange;
+            calibration.maxY = centerY + kFactoryStickCalibrationHalfRange;
+            calibration.valid = true;
+        }
+    }
+
+    if (failure) {
+        [self emitTelemetry:"stickCalibration.decoded"
+                     detail:[NSString stringWithFormat:@"valid=false reason=%@", failure]
+                 forContext:context];
+    } else {
+        [self emitTelemetry:"stickCalibration.decoded"
+                     detail:[NSString stringWithFormat:@"valid=true centerX=%d centerY=%d x=[%d,%d] y=[%d,%d] offsets=%lu/%lu",
+                             calibration.centerX, calibration.centerY,
+                             calibration.minX, calibration.maxX,
+                             calibration.minY, calibration.maxY,
+                             (unsigned long)xOffset, (unsigned long)yOffset]
+                 forContext:context];
+    }
+
+    __weak BLEManager *weakSelf = self;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        BLEManager *strongSelf = weakSelf;
+        if (strongSelf && strongSelf->_stickCalibrationCallback) {
+            strongSelf->_stickCalibrationCallback(side, calibration);
+        }
+    });
 }
 
 - (NSData *)dataFromHexString:(NSString *)hexString {
@@ -2104,6 +2317,11 @@ didUpdateValueForCharacteristic:(CBCharacteristic *)characteristic
                              (unsigned long)data.length,
                              [self hexStringForData:data maxBytes:nfcResponse ? 192 : 24]]
                  forContext:context];
+        // Matched by content, not by the command in flight, so a late reply
+        // still lands; the in-flight check below completes the command.
+        if (BLEIsFactoryStickCalibrationReply(data)) {
+            [self handleFactoryStickCalibrationReply:data forContext:context];
+        }
         if (context.waitingForResponse) {
             const uint8_t *responseBytes = (const uint8_t *)data.bytes;
             if (data.length > 0 && responseBytes[0] != context.currentCommandID) {

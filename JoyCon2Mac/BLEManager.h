@@ -12,6 +12,9 @@ using JoyConDataCallback = std::function<void(const std::vector<uint8_t>&, JoyCo
 using JoyConStatusCallback = std::function<void(JoyConSide, const char *, const char *, const char *)>;
 using JoyConTelemetryCallback = std::function<void(JoyConSide, const char *, const char *, const char *)>;
 using JoyConNFCCallback = std::function<void(const NFCReader::Event &)>;
+// Factory stick calibration decoded from the controller; `valid` false when
+// the read failed, so the learned centre stays in use.
+using JoyConStickCalibrationCallback = std::function<void(JoyConSide, const StickFactoryCalibration &)>;
 
 @interface BLEManager : NSObject <CBCentralManagerDelegate, CBPeripheralDelegate>
 
@@ -33,6 +36,15 @@ using JoyConNFCCallback = std::function<void(const NFCReader::Event &)>;
 - (void)setAutoReconnectEnabled:(BOOL)enabled;
 // Whether any Joy-Con is connected right now.
 - (BOOL)hasConnectedJoyCon;
+// Like disconnect, then calls `completion` once every Joy-Con has reported
+// disconnected or `timeout` has passed, whichever is first. Shutdown waits on
+// this so the rumble-off and the orderly disconnect actually reach the air.
+- (void)disconnectThenCall:(void (^)(void))completion timeout:(NSTimeInterval)timeout;
+// Reads each connected Joy-Con's factory stick calibration from its SPI flash
+// and reports it through the stick calibration callback. Also done on its own
+// once a Joy-Con finishes its startup commands.
+- (void)requestFactoryStickCalibration;
+- (void)setStickCalibrationCallback:(JoyConStickCalibrationCallback)callback;
 
 // Command sending
 - (void)sendCommand:(NSData *)commandData;

@@ -6,6 +6,7 @@
 #include <climits>
 #include <cstdlib>
 #include <atomic>
+#include <mutex>
 
 // Helper function to convert two bytes to signed 16-bit integer
 static int16_t to_signed_16(uint8_t lsb, uint8_t msb) {
@@ -39,8 +40,53 @@ void SetStickTuning(float deadzone, float sensitivity) {
 float GetStickDeadzone() { return g_stickDeadzone.load(); }
 float GetStickSensitivity() { return g_stickSensitivity.load(); }
 
+// Factory calibration read from the controller, per side. A struct cannot be
+// a lock-free atomic, so a mutex guards it; the packet path takes one copy
+// per report, which is a few hundred uncontended locks a second.
+static std::mutex g_stickFactoryMutex;
+static StickFactoryCalibration g_stickFactoryCalibration[2];
+
+static size_t factoryIndexForSide(JoyConSide side) {
+    return side == JoyConSide::Right ? 1 : 0;
+}
+
+void SetStickFactoryCalibration(JoyConSide side, const StickFactoryCalibration& calibration) {
+    StickFactoryCalibration checked = calibration;
+    // A range that does not bracket its centre would divide by zero or flip
+    // sign in DecodeJoystick. Fail closed: keep the learned centre instead.
+    if (checked.valid &&
+        (checked.minX >= checked.centerX || checked.maxX <= checked.centerX ||
+         checked.minY >= checked.centerY || checked.maxY <= checked.centerY)) {
+        checked.valid = false;
+    }
+    std::lock_guard<std::mutex> lock(g_stickFactoryMutex);
+    g_stickFactoryCalibration[factoryIndexForSide(side)] = checked;
+}
+
+StickFactoryCalibration GetStickFactoryCalibration(JoyConSide side) {
+    std::lock_guard<std::mutex> lock(g_stickFactoryMutex);
+    return g_stickFactoryCalibration[factoryIndexForSide(side)];
+}
+
 void ResetStickCalibration() {
+    // The factory values go too, so a recalibration starts from nothing; the
+    // daemon asks the controller for them again afterwards.
+    {
+        std::lock_guard<std::mutex> lock(g_stickFactoryMutex);
+        g_stickFactoryCalibration[0] = StickFactoryCalibration();
+        g_stickFactoryCalibration[1] = StickFactoryCalibration();
+    }
     g_stickRecalibrationRequested.store(true);
+}
+
+// Maps a raw 12-bit reading onto [-1, 1] against the factory centre and the
+// matching half-range, so an asymmetric stick reaches +/-1 at both ends.
+static float normalizeAgainstFactory(int raw, int center, int minimum, int maximum) {
+    const int halfRange = raw >= center ? (maximum - center) : (center - minimum);
+    if (halfRange <= 0) {
+        return 0.0f;
+    }
+    return std::clamp(static_cast<float>(raw - center) / static_cast<float>(halfRange), -1.0f, 1.0f);
 }
 
 static bool rawLooksLikeNeutral(int raw) {
@@ -131,12 +177,28 @@ StickData DecodeJoystick(const std::vector<uint8_t>& buffer, JoyConSide side, Jo
     }
     StickCalibration& calibration = isLeft ? leftCalibration : rightCalibration;
 
-    if (!updateStickCalibration(calibration, x_raw, y_raw)) {
-        return { 0, 0, 0, 0 };
-    }
+    // Keep learning the neutral centre even while the factory values are in
+    // use, so dropping them later falls back to a measured centre, not 2048.
+    const bool learnedReady = updateStickCalibration(calibration, x_raw, y_raw);
+    const StickFactoryCalibration factory = GetStickFactoryCalibration(side);
+    // Full physical travel in the units the deadzone/sensitivity code below
+    // expects: the learned path reaches it at about +/-1200 raw counts.
+    const float fullTravel = 1.0f / kStickBaseGain;
 
-    float x = (x_raw - calibration.centerX) / 2048.0f;
-    float y = (y_raw - calibration.centerY) / 2048.0f;
+    float x;
+    float y;
+    if (factory.valid) {
+        // The factory range is full travel, so the stick saturates exactly
+        // where the controller says it does, with no settling period.
+        x = normalizeAgainstFactory(x_raw, factory.centerX, factory.minX, factory.maxX) * fullTravel;
+        y = normalizeAgainstFactory(y_raw, factory.centerY, factory.minY, factory.maxY) * fullTravel;
+    } else {
+        if (!learnedReady) {
+            return { 0, 0, 0, 0 };
+        }
+        x = (x_raw - calibration.centerX) / 2048.0f;
+        y = (y_raw - calibration.centerY) / 2048.0f;
+    }
 
     if (!upright) {
         float tx = x, ty = y;
@@ -152,7 +214,6 @@ StickData DecodeJoystick(const std::vector<uint8_t>& buffer, JoyConSide side, Jo
     // where full physical travel is 1 / kStickBaseGain), so saved settings
     // keep the same size.
     const float deadzone = g_stickDeadzone.load();
-    const float fullTravel = 1.0f / kStickBaseGain;
     const float radius = std::hypot(x, y);
     if (radius <= deadzone || deadzone >= fullTravel) {
         return { 0, 0, 0, 0 };
