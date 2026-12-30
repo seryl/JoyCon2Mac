@@ -88,11 +88,34 @@ struct DualSenseUSBInputReport {
     int16_t  accelY;
     int16_t  accelZ;
     uint32_t sensorTimestamp;
-    uint8_t  reserved[32];
+    // The tail is not padding. SDL and hid-playstation read the touchpad
+    // contacts and the battery out of it, and a zero means two fingers down
+    // at (0, 0) and an empty battery.
+    uint8_t  sensorTemperature;
+    uint8_t  touch1Contact;      // bit 7 set = no finger; low bits = contact id
+    uint8_t  touch1Data[3];
+    uint8_t  touch2Contact;
+    uint8_t  touch2Data[3];
+    uint8_t  reserved3[12];
+    uint8_t  status;             // low nibble battery 0..10, 0x10 = on USB power
+    uint8_t  reserved4[10];
 } __attribute__((packed));
 
 static_assert(sizeof(DualSenseUSBInputReport) == 64,
               "DualSense USB input report must remain 64 bytes");
+static_assert(__builtin_offsetof(DualSenseUSBInputReport, touch1Contact) == 33,
+              "first touch contact byte of the DualSense report");
+static_assert(__builtin_offsetof(DualSenseUSBInputReport, touch2Contact) == 37,
+              "second touch contact byte of the DualSense report");
+static_assert(__builtin_offsetof(DualSenseUSBInputReport, status) == 53,
+              "battery status byte of the DualSense report");
+
+enum : uint8_t {
+    kDualSenseTouchInactive   = 0x80,
+    // A virtual controller has no battery of its own: report full, not
+    // charging, rather than the empty one a zero means.
+    kDualSenseBatteryFull     = 0x0A
+};
 
 enum : uint32_t {
     kVirtualJoyConUserClientStandard = 0,
@@ -126,20 +149,54 @@ enum : uint32_t {
     kVirtualLocationKeyboard  = 0x4A433204
 };
 
-static JoyConRumbleReportData g_latestRumbleReport = {};
+// The latest rumble request, written on the DualSense device's queue
+// (setReport) and on the user client's queue (Start/Stop), read on the user
+// client's queue (CopyRumbleReport). The 8-byte struct is kept packed in one
+// word and every access is atomic, so a reader never sees a new sequence
+// number with old amplitudes.
+static_assert(sizeof(JoyConRumbleReportData) == sizeof(uint64_t),
+              "the rumble report must fit one atomic word");
+static uint64_t g_latestRumbleWord = 0;
+
+static uint64_t PackRumble(const JoyConRumbleReportData & report) {
+    uint64_t word = 0;
+    memcpy(&word, &report, sizeof(word));
+    return word;
+}
+
+static JoyConRumbleReportData UnpackRumble(uint64_t word) {
+    JoyConRumbleReportData report = {};
+    memcpy(&report, &word, sizeof(report));
+    return report;
+}
+
+static JoyConRumbleReportData LoadRumbleReport() {
+    // SYNC POINT: pairs with the release in PublishRumbleReport.
+    return UnpackRumble(__atomic_load_n(&g_latestRumbleWord, __ATOMIC_ACQUIRE));
+}
 
 static void PublishRumbleReport(uint8_t lowFrequency, uint8_t highFrequency, bool force) {
-    if (!force &&
-        g_latestRumbleReport.lowFrequency == lowFrequency &&
-        g_latestRumbleReport.highFrequency == highFrequency) {
-        return;
+    uint64_t current = __atomic_load_n(&g_latestRumbleWord, __ATOMIC_ACQUIRE);
+    for (;;) {
+        const JoyConRumbleReportData seen = UnpackRumble(current);
+        if (!force &&
+            seen.lowFrequency == lowFrequency &&
+            seen.highFrequency == highFrequency) {
+            return;
+        }
+        JoyConRumbleReportData next = seen;
+        next.lowFrequency = lowFrequency;
+        next.highFrequency = highFrequency;
+        next.active = (lowFrequency || highFrequency) ? 1 : 0;
+        next.reserved = 0;
+        next.sequence = seen.sequence + 1;
+        // SYNC POINT: pairs with the acquire in LoadRumbleReport. On failure
+        // `current` holds the word another queue just published; retry on it.
+        if (__atomic_compare_exchange_n(&g_latestRumbleWord, &current, PackRumble(next),
+                                        false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+            return;
+        }
     }
-
-    g_latestRumbleReport.lowFrequency = lowFrequency;
-    g_latestRumbleReport.highFrequency = highFrequency;
-    g_latestRumbleReport.active = (lowFrequency || highFrequency) ? 1 : 0;
-    g_latestRumbleReport.reserved = 0;
-    g_latestRumbleReport.sequence += 1;
 }
 
 enum : uint32_t {
@@ -986,6 +1043,9 @@ kern_return_t VirtualJoyConDualSenseDevice::dispatchDualSenseReport(JoyConReport
     report.accelY = motion.accel[1];
     report.accelZ = motion.accel[2];
     report.sensorTimestamp = motion.timestamp * 3;   // counts thirds of a microsecond
+    report.touch1Contact = kDualSenseTouchInactive;
+    report.touch2Contact = kDualSenseTouchInactive;
+    report.status        = kDualSenseBatteryFull;
 
     memcpy(report.packetSequence, &packetSequence, sizeof(report.packetSequence));
     packetSequence++;
@@ -1574,14 +1634,14 @@ static kern_return_t CopyRumbleReport(OSObject * target, void * reference, IOUse
         return kIOReturnBadArgument;
     }
 
+    const JoyConRumbleReportData latest = LoadRumbleReport();
     if (arguments->structureOutputDescriptor) {
         return CopyBytesToDescriptor(arguments->structureOutputDescriptor,
-                                     &g_latestRumbleReport,
-                                     sizeof(g_latestRumbleReport));
+                                     &latest,
+                                     sizeof(latest));
     }
 
-    arguments->structureOutput = OSData::withBytes(&g_latestRumbleReport,
-                                                   sizeof(g_latestRumbleReport));
+    arguments->structureOutput = OSData::withBytes(&latest, sizeof(latest));
     if (!arguments->structureOutput) {
         return kIOReturnNoMemory;
     }
