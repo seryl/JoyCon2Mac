@@ -1272,6 +1272,11 @@ static void printJSONState(const std::vector<uint8_t>& buffer, JoyConSide side, 
         << "\"magValid\":" << (sideMagnetometer.valid ? "true" : "false") << ","
         << "\"magCalibrated\":" << (orientation.magnetometerCalibrated() ? "true" : "false") << ","
         << "\"headingStabilized\":" << (orientation.headingStabilized() ? "true" : "false") << ","
+        // Zero-rate error the tracker has learned on top of the saved
+        // calibration, deg/s body frame.
+        << "\"learnedBiasX\":" << orientation.biasX() << ","
+        << "\"learnedBiasY\":" << orientation.biasY() << ","
+        << "\"learnedBiasZ\":" << orientation.biasZ() << ","
         << "\"mouseX\":" << sideMouse.deltaX << ","
         << "\"mouseY\":" << sideMouse.deltaY << ","
         << "\"mouseDistance\":" << sideMouse.distance << ","

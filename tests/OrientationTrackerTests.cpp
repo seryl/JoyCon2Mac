@@ -262,6 +262,59 @@ void TestBytesThatAreNotAMagnetometerNeverCalibrate() {
     Check(error < 1, "gyro tracking is untouched by them", error);
 }
 
+void TestBiasOnTiltAxisIsLearnedFromGravity() {
+    // No magnetometer. A rate error about the body X axis (a tilt axis for
+    // this motion) leans the estimate steadily against gravity; the
+    // integral term learns it, and the pose error that was there with the
+    // proportional term alone goes away.
+    OrientationTracker t;
+    MagOptions options;
+    options.magnetometer = false;
+    options.gyroBias[0] = 0.5;
+    const double error = PlayMag(t, Aiming, 90, options);
+    Check(std::fabs(t.biasX() - 0.5) < 0.1, "x bias learned from gravity", t.biasX());
+    Check(std::fabs(t.biasY()) < 0.1 && std::fabs(t.biasZ()) < 0.2, "no bias invented on the other axes", t.biasZ());
+    Check(error < 1.5, "pose settles once the bias is learned", error);
+}
+
+void TestBiasOnYawAxisIsLearnedFromMagnetometer() {
+    // A rate error about world up is invisible to gravity. With the
+    // magnetometer it is learned, and once learned the heading holds even
+    // when the magnetometer is taken away again.
+    OrientationTracker t;
+    MagOptions options;
+    options.gyroBias[2] = 0.5;
+    PlayMag(t, Aiming, 90, options);
+    Check(std::fabs(t.biasZ() - 0.5) < 0.15, "z bias learned from the magnetometer", t.biasZ());
+    MagOptions gyroOnly = options;
+    gyroOnly.magnetometer = false;
+    const double error = PlayMag(t, [](double s) { return Aiming(90 + s); }, 30, gyroOnly);
+    Check(error < 3, "heading holds for half a minute without the magnetometer", error);
+    OrientationTracker control;
+    const double uncorrected = PlayMag(control, Aiming, 30, gyroOnly);
+    Check(uncorrected > 10, "the control without learning drifts", uncorrected);
+}
+
+void TestBigErrorsAreNotLearnedAsBias() {
+    // Lost reports: the tilt jumps 60 degrees with no gyro. Gravity levels
+    // it back, and the jump must not be learned as a rate.
+    OrientationTracker t;
+    Play(t, [](double s) { return Pose(0, 0, 30 * std::min(1.0, s)); }, 2);
+    Play(t, [](double) { return Pose(60, 0, 30); }, 6);
+    Check(std::fabs(t.biasX()) < 0.05 && std::fabs(t.biasY()) < 0.05, "a jump is not bias", t.biasX());
+}
+
+void TestSlowTurnUnderRestThresholdIsNotLearnedAsBias() {
+    // Turning at 0.8 deg/s reads as rest. The old behaviour (hold, follow
+    // gravity) stays, and the bias must stay at zero.
+    OrientationTracker t;
+    Play(t, [](double s) { return Pose(0.8 * s, 0, 0); }, 30);
+    Check(std::fabs(t.biasX()) < 0.05, "slow tilt is not learned as bias", t.biasX());
+    OrientationTracker y;
+    Play(y, [](double s) { return Pose(0, 0, 0.8 * s); }, 30);
+    Check(std::fabs(y.biasZ()) < 0.05, "slow yaw turn is not learned as bias", y.biasZ());
+}
+
 void TestMagnetometerNeedsTurningToCalibrate() {
     // Flat on the table, turning about Z only, the field's vertical part and
     // the offset's cannot be told apart: no calibration, and the gyro-only
@@ -311,6 +364,10 @@ int main() {
     TestMagnetometerIgnoresDisturbance();
     TestMagnetometerRefitsAfterTheFieldChanges();
     TestBytesThatAreNotAMagnetometerNeverCalibrate();
+    TestBiasOnTiltAxisIsLearnedFromGravity();
+    TestBiasOnYawAxisIsLearnedFromMagnetometer();
+    TestBigErrorsAreNotLearnedAsBias();
+    TestSlowTurnUnderRestThresholdIsNotLearnedAsBias();
     TestMagnetometerNeedsTurningToCalibrate();
     TestMagnetometerAtRestIsHarmless();
     TestMagnetometerBeforeTrackingIsIgnored();

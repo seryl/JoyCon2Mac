@@ -86,7 +86,32 @@ public:
     // error of e deg/s on the gyro leaves e times this much heading error.
     static constexpr double kMagHeadingTimeConstant = 1.0;   // seconds
 
+    // Gyro zero-rate error learned while tracking (Mahony's integral term).
+    // The rates handed to update() already have the daemon's rest
+    // calibration removed; what is left changes with temperature and is
+    // learned here from the steady error against gravity (tilt axes) and the
+    // magnetometer (the yaw axis, which gravity cannot see). Each channel's
+    // integral gain is its proportional gain over this time, so a step in
+    // bias is learned in about this long. Nothing is learned at rest: there
+    // the rates are not integrated, so there is no error to learn from, and
+    // a slow deliberate turn under the rest threshold would otherwise be
+    // mistaken for bias.
+    static constexpr double kBiasLearnSeconds = 20.0;
+    // Only small steady errors are bias. A big one is lost reports, a knock,
+    // or a magnet, and would be learned as a rate that is not there.
+    static constexpr double kBiasMaxError = 0.1;     // radians
+    // Right after a rest hold the estimate lags whatever moved during the
+    // hold (a tilt under the rest threshold, say); that error is the hold's,
+    // not the gyro's, so learning waits this long after motion resumes.
+    static constexpr double kBiasSettleSeconds = 1.0;
+    // A learned bias beyond this is a fault, not drift.
+    static constexpr double kMaxLearnedBias = 3.0;   // deg/s
+
     bool valid() const { return valid_; }
+    // The learned zero-rate error, deg/s, body frame.
+    double biasX() const { return biasX_; }
+    double biasY() const { return biasY_; }
+    double biasZ() const { return biasZ_; }
     // True while the magnetometer is calibrated and the latest sample was
     // used to steer the heading. False means gyro only, as without a sensor.
     bool headingStabilized() const { return magLocked_; }
@@ -101,6 +126,10 @@ public:
     void update(double gx, double gy, double gz,
                 double ax, double ay, double az, double dt) {
         const double accel = std::sqrt(ax * ax + ay * ay + az * az);
+        // What is left of the zero-rate error after the daemon's calibration.
+        gx -= biasX_;
+        gy -= biasY_;
+        gz -= biasZ_;
         if (!valid_) {
             if (accel < 0.5) return;   // no IMU data yet
             w_ = 1;
@@ -111,6 +140,8 @@ public:
             // At rest the rates are left out, so the heading cannot drift. The
             // tilt still follows gravity below, which never turns the heading.
             const bool resting = updateRest(gx, gy, gz, ax, ay, az, dt);
+            resting_ = resting;
+            movingSeconds_ = resting ? 0.0 : movingSeconds_ + dt;
             if (dt <= kMaxStepSeconds && !resting) {
                 // Average of the rates at both ends of the step; at 30 ms per
                 // report a single end is noticeably off during fast turns.
@@ -124,6 +155,19 @@ public:
             }
             const double trust = 1.0 - std::fabs(accel - 1.0) / kGravityTolerance;
             if (trust > 0) {
+                if (canLearnBias(dt)) {
+                    // Mahony's integral term for the tilt axes: the angle (body
+                    // frame, radians) from the up direction this orientation
+                    // predicts to the one the accelerometer measures. A rate
+                    // error that keeps leaning the estimate one way shows up as
+                    // a steady error, and is learned as bias at Kp / T.
+                    double ex, ey, ez;
+                    errorToward(ax / accel, ay / accel, az / accel, ex, ey, ez);
+                    if (length(ex, ey, ez) < kBiasMaxError) {
+                        const double gain = trust * dt / (kGravityTimeConstant * kBiasLearnSeconds) * 180.0 / M_PI;
+                        learnBias(ex * gain, ey * gain, ez * gain);
+                    }
+                }
                 levelTowards(ax / accel, ay / accel, az / accel,
                              trust * (1.0 - std::exp(-dt / kGravityTimeConstant)));
             }
@@ -272,6 +316,13 @@ public:
         const double error = std::atan2(wx * B[1] - wy * B[0], wx * B[0] + wy * B[1]);
         const double amount = dt > 0 ? 1.0 - std::exp(-dt / kMagHeadingTimeConstant) : 0.0;
         turnHeading(error * amount);
+        if (canLearnBias(dt) && std::fabs(error) < kBiasMaxError) {
+            // The yaw-axis integral: a heading error that keeps coming back
+            // is a rate error about world up. World up in the body frame is
+            // the last row of R, so that is the axis the bias is learned on.
+            const double gain = dt / (kMagHeadingTimeConstant * kBiasLearnSeconds) * 180.0 / M_PI;
+            learnBias(-error * R[2][0] * gain, -error * R[2][1] * gain, -error * R[2][2] * gain);
+        }
         magLocked_ = true;
     }
 
@@ -350,6 +401,30 @@ private:
         magGoodSeconds_ = 0;
     }
 
+    bool canLearnBias(double dt) const {
+        return !resting_ && dt > 0 && dt <= kMaxStepSeconds && movingSeconds_ >= kBiasSettleSeconds;
+    }
+
+    // Adds to the learned bias, deg/s, keeping it inside kMaxLearnedBias.
+    void learnBias(double dx, double dy, double dz) {
+        biasX_ = std::clamp(biasX_ + dx, -kMaxLearnedBias, kMaxLearnedBias);
+        biasY_ = std::clamp(biasY_ + dy, -kMaxLearnedBias, kMaxLearnedBias);
+        biasZ_ = std::clamp(biasZ_ + dz, -kMaxLearnedBias, kMaxLearnedBias);
+    }
+
+    // The small rotation (body frame, radians) that would turn the up
+    // direction this orientation predicts onto the measured one `a` (a unit
+    // vector): predicted x measured.
+    void errorToward(double ax, double ay, double az, double &ex, double &ey, double &ez) const {
+        // World up in the body frame is the last row of R.
+        const double ux = 2 * (x_ * z_ - w_ * y_);
+        const double uy = 2 * (y_ * z_ + w_ * x_);
+        const double uz = 1 - 2 * (x_ * x_ + y_ * y_);
+        ex = uy * az - uz * ay;
+        ey = uz * ax - ux * az;
+        ez = ux * ay - uy * ax;
+    }
+
     // Body-to-world rotation matrix of the current quaternion.
     void rotation(double R[3][3]) const {
         R[0][0] = 1 - 2 * (y_ * y_ + z_ * z_); R[0][1] = 2 * (x_ * y_ - w_ * z_); R[0][2] = 2 * (x_ * z_ + w_ * y_);
@@ -406,6 +481,9 @@ private:
     double restSeconds_ = 0;
     double restAccelX_ = 0, restAccelY_ = 0, restAccelZ_ = 0;
     double averageX_ = 0, averageY_ = 0, averageZ_ = 0;
+    bool resting_ = false;
+    double movingSeconds_ = 0;                  // since the last rest hold ended
+    double biasX_ = 0, biasY_ = 0, biasZ_ = 0;   // learned, deg/s
 
     // Magnetometer fit: sums of the normal equations, and the latest solution.
     double magWeight_ = 0;

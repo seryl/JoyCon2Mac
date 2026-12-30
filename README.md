@@ -88,7 +88,7 @@ The version shown in Settings › About comes from the latest `vX.Y.Z` git tag (
 - Tracks accelerometer and gyroscope data per Joy-Con.
 - Shows individual and fused IMU telemetry in the app.
 - Displays a 3D orientation preview, pitch/roll/yaw values, and raw gyro/accelerometer values.
-- Uses gravity for pitch/roll and the gyro for yaw. Yaw holds while a Joy-Con is at rest, and once the Joy-Con has been turned and tilted a little the magnetometer takes over holding it, so it no longer drifts while moving. The Gyro page shows the raw field and whether it is calibrating or holding yaw. Use Recenter, or double-click the 3D view, to set straight ahead by hand; until the magnetometer holds yaw, the view also recenters itself when held still near straight ahead.
+- Uses gravity for pitch/roll and the gyro for yaw. Yaw holds while a Joy-Con is at rest, and once the Joy-Con has been turned and tilted a little the magnetometer takes over holding it, so it no longer drifts while moving. While moving, the tracker also learns what is left of the gyro's zero-rate error from the steady disagreement with gravity and the magnetometer (a Mahony integral term), so yaw stays put for a while even when the magnetometer is briefly disturbed. The Gyro page shows the raw field and whether it is calibrating or holding yaw. Use Recenter, or double-click the 3D view, to set straight ahead by hand; until the magnetometer holds yaw, the view also recenters itself when held still near straight ahead.
 
 ### NFC
 
