@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<!--
+	  Lets the daemon open the driver's user client when the driver is built
+	  without allow-any-userclient-access (DEXT_RESTRICT_CLIENTS=1). Ad hoc
+	  signing can carry this only with AMFI disabled, which the development
+	  install already requires.
+	-->
+	<key>com.apple.developer.driverkit.userclient-access</key>
+	<array>
+		<string>local.joycon2mac.driver</string>
+	</array>
+</dict>
+</plist>

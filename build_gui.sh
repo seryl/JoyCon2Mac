@@ -91,7 +91,13 @@ swiftc \
     "$ROOT_DIR"/JoyCon2MacApp/*.swift \
     -o "$MACOS_DIR/JoyCon2Mac"
 
-codesign -s "$SIGN_IDENTITY" -f "$HELPER_APP" >/dev/null
+if [ "${DEXT_RESTRICT_CLIENTS:-0}" = "1" ]; then
+    # Matches a driver built with DEXT_RESTRICT_CLIENTS=1 (see build_driver.sh).
+    codesign -s "$SIGN_IDENTITY" -f --generate-entitlement-der \
+        --entitlements "$ROOT_DIR/JoyCon2Mac/JoyCon2MacDaemon.entitlements" "$HELPER_APP" >/dev/null
+else
+    codesign -s "$SIGN_IDENTITY" -f "$HELPER_APP" >/dev/null
+fi
 codesign -s "$SIGN_IDENTITY" -f --deep --generate-entitlement-der --entitlements "$APP_ENTITLEMENTS" "$APP_DIR" >/dev/null
 
 echo "Built: $APP_DIR"

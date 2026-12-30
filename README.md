@@ -186,6 +186,16 @@ Use an app that sends controller vibration through the DualSense output report p
 - CMake 3.20 or newer
 - Local driver-development machine with SIP/AMFI disabled for this unverified build
 
+## Driver Access
+
+The driver is signed, by default, so that any local process may open its user client. That is the same posture as Karabiner's virtual HID driver, and it means any program running as you could inject gamepad, mouse or keyboard input through it, bypassing Input Monitoring. To restrict access to the daemon, build both halves with:
+
+```bash
+DEXT_RESTRICT_CLIENTS=1 ./build_all.sh
+```
+
+The driver then carries no `allow-any-userclient-access` entitlement and the daemon is signed with `com.apple.developer.driverkit.userclient-access` for it. Ad hoc signing can only carry that entitlement with AMFI disabled, which the development install already requires.
+
 ## Build Commands
 
 ```bash

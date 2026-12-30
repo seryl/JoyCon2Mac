@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<!--
+	  Same as VirtualJoyConDriver.entitlements without
+	  com.apple.developer.driverkit.allow-any-userclient-access, so only a
+	  process signed with com.apple.developer.driverkit.userclient-access
+	  naming local.joycon2mac.driver (the daemon) can open the user client.
+	  Selected by DEXT_RESTRICT_CLIENTS=1 in build_driver.sh.
+	-->
+	<key>com.apple.developer.driverkit</key>
+	<true/>
+	<key>com.apple.developer.driverkit.family.hid.device</key>
+	<true/>
+	<key>com.apple.developer.driverkit.transport.hid</key>
+	<true/>
+</dict>
+</plist>

@@ -18,6 +18,19 @@ SIGN_IDENTITY="${CODE_SIGN_IDENTITY:--}"
 DEXT_PROVISIONING_PROFILE="${DEXT_PROVISIONING_PROFILE:-}"
 echo "Using code signing identity: $SIGN_IDENTITY"
 
+# By default any local process may open the driver's user client and inject
+# gamepad, mouse and keyboard input (the Karabiner posture). With
+# DEXT_RESTRICT_CLIENTS=1 the driver is signed without that allowance and
+# only a process holding com.apple.developer.driverkit.userclient-access for
+# local.joycon2mac.driver can open it; build_gui.sh signs the daemon with it
+# when given the same variable. Build both halves the same way or the daemon
+# cannot reach the driver.
+DEXT_ENTITLEMENTS="VirtualJoyConDriver/VirtualJoyConDriver.entitlements"
+if [ "${DEXT_RESTRICT_CLIENTS:-0}" = "1" ]; then
+    DEXT_ENTITLEMENTS="VirtualJoyConDriver/VirtualJoyConDriver-restricted.entitlements"
+    echo "Restricting user-client access to entitled processes"
+fi
+
 if [ -n "$DEXT_PROVISIONING_PROFILE" ] && [ "$SIGN_IDENTITY" = "-" ]; then
     echo "DEXT_PROVISIONING_PROFILE requires CODE_SIGN_IDENTITY to be set." >&2
     exit 1
@@ -245,7 +258,7 @@ fi
 
 # Sign the driver
 echo "Step 4: Signing driver..."
-codesign -s "$SIGN_IDENTITY" -f --generate-entitlement-der --entitlements VirtualJoyConDriver/VirtualJoyConDriver.entitlements "$DEXT_DIR"
+codesign -s "$SIGN_IDENTITY" -f --generate-entitlement-der --entitlements "$DEXT_ENTITLEMENTS" "$DEXT_DIR"
 
 echo ""
 echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
