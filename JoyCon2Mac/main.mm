@@ -7,6 +7,8 @@
 #include "DualSenseMotion.h"
 #include "TelemetryStream.h"
 #include <iostream>
+#include <fstream>
+#include <sstream>
 #include <iomanip>
 #include <sstream>
 #include <string>
@@ -234,6 +236,115 @@ static void capturePacketIfActive(const std::vector<uint8_t>& buffer, JoyConSide
     }
     line[length++] = '\n';
     fwrite(line, 1, (size_t)length, g_captureFile);
+}
+
+// Replay of a captureIMU file, started by the "replay" control command.
+// Packets are fed to onJoyConData at the cadence they were recorded, so the
+// whole daemon (decoder, emitter, HID posting, state JSON) and the GUI run
+// on recorded data without a controller. Meant for use with the controllers
+// off; a live packet and a replayed one would otherwise interleave.
+void onJoyConData(const std::vector<uint8_t>& buffer, JoyConSide side);
+void emitDaemonEvent(const char *status, const char *detail);
+struct ReplayPacket {
+    uint64_t nanos;
+    JoyConSide side;
+    std::vector<uint8_t> bytes;
+};
+static std::vector<ReplayPacket> g_replayPackets;
+static size_t g_replayIndex = 0;
+static dispatch_source_t g_replayTimer = nullptr;
+static uint64_t g_replayStartNanos = 0;
+static double g_replaySpeed = 1.0;
+// A 40 s capture of two controllers is ~400 KB; this is room for an hour.
+static const size_t kReplayMaxBytes = 64u * 1024u * 1024u;
+
+static void stopReplay(const char *reason) {
+    if (g_replayTimer) {
+        dispatch_source_cancel(g_replayTimer);
+        g_replayTimer = nullptr;
+    }
+    if (!g_replayPackets.empty()) {
+        emitDaemonEvent("replay", reason);
+    }
+    g_replayPackets.clear();
+    g_replayPackets.shrink_to_fit();
+    g_replayIndex = 0;
+}
+
+static bool loadReplay(NSString *path) {
+    NSError *error = nil;
+    NSDictionary *attributes = [[NSFileManager defaultManager] attributesOfItemAtPath:path error:&error];
+    if (!attributes || [attributes fileSize] > kReplayMaxBytes) {
+        emitDaemonEvent("replay", "capture file missing or larger than 64 MB");
+        return false;
+    }
+    std::ifstream in(path.fileSystemRepresentation);
+    if (!in) {
+        emitDaemonEvent("replay", "capture file could not be opened");
+        return false;
+    }
+    std::vector<ReplayPacket> packets;
+    std::string line;
+    size_t malformed = 0;
+    while (std::getline(in, line)) {
+        std::istringstream fields(line);
+        unsigned long long nanos = 0;
+        char side = 0;
+        std::string hex;
+        if (!(fields >> nanos >> side >> hex) || (side != 'L' && side != 'R') || hex.size() % 2 != 0 || hex.empty()) {
+            malformed++;
+            continue;
+        }
+        ReplayPacket packet;
+        packet.nanos = nanos;
+        packet.side = side == 'L' ? JoyConSide::Left : JoyConSide::Right;
+        packet.bytes.reserve(hex.size() / 2);
+        bool ok = true;
+        for (size_t i = 0; i < hex.size(); i += 2) {
+            char *end = nullptr;
+            const std::string pair = hex.substr(i, 2);
+            const unsigned long value = strtoul(pair.c_str(), &end, 16);
+            if (!end || *end != '\0') { ok = false; break; }
+            packet.bytes.push_back((uint8_t)value);
+        }
+        if (!ok || (!packets.empty() && packet.nanos < packets.back().nanos)) {
+            malformed++;
+            continue;
+        }
+        packets.push_back(std::move(packet));
+    }
+    if (packets.empty()) {
+        emitDaemonEvent("replay", "capture file has no usable packets");
+        return false;
+    }
+    g_replayPackets = std::move(packets);
+    g_replayIndex = 0;
+    emitDaemonEvent("replay", [[NSString stringWithFormat:@"loaded %zu packets (%zu malformed lines) from %@",
+                                 g_replayPackets.size(), malformed, path] UTF8String]);
+    return true;
+}
+
+static void startReplay(NSString *path, double speed) {
+    stopReplay("replay stopped");
+    if (!loadReplay(path)) return;
+    g_replaySpeed = std::clamp(speed, 0.1, 10.0);
+    g_replayStartNanos = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    g_replayTimer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, dispatch_get_main_queue());
+    dispatch_source_set_timer(g_replayTimer, DISPATCH_TIME_NOW, 2 * NSEC_PER_MSEC, 500 * NSEC_PER_USEC);
+    dispatch_source_set_event_handler(g_replayTimer, ^{
+        const uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+        const double elapsed = (double)(now - g_replayStartNanos) * g_replaySpeed;
+        const uint64_t first = g_replayPackets.front().nanos;
+        while (g_replayIndex < g_replayPackets.size()
+               && (double)(g_replayPackets[g_replayIndex].nanos - first) <= elapsed) {
+            const ReplayPacket &packet = g_replayPackets[g_replayIndex++];
+            onJoyConData(packet.bytes, packet.side);
+        }
+        if (g_replayIndex >= g_replayPackets.size()) {
+            stopReplay("replay finished");
+        }
+    });
+    dispatch_resume(g_replayTimer);
 }
 
 static void emitJSONLine(const std::string& line, bool droppable = false) {
@@ -684,6 +795,14 @@ static void applyControlCommand(NSDictionary *command) {
         }
         g_captureEndNanos = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) + (uint64_t)(duration * 1.0e9);
         emitDaemonEvent("captureIMU", [[NSString stringWithFormat:@"capturing %.0fs to %@", duration, path] UTF8String]);
+    } else if ([cmd isEqualToString:@"replay"]) {
+        // {"cmd":"replay","path":"/abs/capture.txt","speed":1.0}; controllers off.
+        NSString *path = command[@"path"];
+        NSNumber *speed = command[@"speed"];
+        if (![path isKindOfClass:[NSString class]] || !path.isAbsolutePath) return;
+        startReplay(path, [speed isKindOfClass:[NSNumber class]] ? speed.doubleValue : 1.0);
+    } else if ([cmd isEqualToString:@"stopReplay"]) {
+        stopReplay("replay stopped");
     } else if ([cmd isEqualToString:@"calibrateGyro"]) {
         if (!g_mouseEmitter) return;
         [g_mouseEmitter requestGyroCalibration];

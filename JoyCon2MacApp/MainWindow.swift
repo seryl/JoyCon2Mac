@@ -27,7 +27,13 @@ private enum AppSection: String, CaseIterable, Identifiable {
 /// nothing here paints a background behind either of them.
 struct MainWindow: View {
     @EnvironmentObject var daemonBridge: DaemonBridge
-    @State private var selection: AppSection? = .controllers
+    @State private var selection: AppSection? = MainWindow.initialSection
+    /// The pane shown at launch. Normally Controllers; for a replay session or
+    /// a screenshot run it can be set from outside:
+    ///   defaults write local.joycon2mac.app ui.initialSection Gyro
+    private static var initialSection: AppSection {
+        AppSection(rawValue: UserDefaults.standard.string(forKey: "ui.initialSection") ?? "") ?? .controllers
+    }
     // Panes that have been built. A pane is built once and then kept: see
     // `detail`.
     @State private var loadedSections: Set<AppSection> = []
