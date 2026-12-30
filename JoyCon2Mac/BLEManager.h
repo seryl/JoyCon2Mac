@@ -31,6 +31,8 @@ using JoyConNFCCallback = std::function<void(const NFCReader::Event &)>;
 // When off, a controller that disconnects is not reconnected until the next
 // explicit scan. Recoveries started by the internal watchdog always reconnect.
 - (void)setAutoReconnectEnabled:(BOOL)enabled;
+// Whether any Joy-Con is connected right now.
+- (BOOL)hasConnectedJoyCon;
 
 // Command sending
 - (void)sendCommand:(NSData *)commandData;

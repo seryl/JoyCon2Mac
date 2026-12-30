@@ -823,6 +823,10 @@ static void BLESystemPowerCallback(void *refcon, io_service_t service, natural_t
     return NO;
 }
 
+- (BOOL)hasConnectedJoyCon {
+    return [self hasContextForSide:JoyConSide::Left] || [self hasContextForSide:JoyConSide::Right];
+}
+
 - (BOOL)hasBothSides {
     return [self hasContextForSide:JoyConSide::Left] && [self hasContextForSide:JoyConSide::Right];
 }

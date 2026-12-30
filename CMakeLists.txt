@@ -221,6 +221,14 @@ if(BUILD_TESTING)
         ${CMAKE_CURRENT_SOURCE_DIR}/JoyCon2Mac
     )
     add_test(NAME orientation_tracker_tests COMMAND orientation_tracker_tests)
+
+    add_executable(driverkit_errors_tests
+        tests/DriverKitErrorsTests.cpp
+    )
+    target_include_directories(driverkit_errors_tests PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/JoyCon2Mac
+    )
+    add_test(NAME driverkit_errors_tests COMMAND driverkit_errors_tests)
 endif()
 
 message(STATUS "Building JoyCon2Mac - Phases 1-5")

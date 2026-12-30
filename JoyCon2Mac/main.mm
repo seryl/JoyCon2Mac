@@ -94,6 +94,15 @@ static bool g_haveLastGamepadReport = false;
 static bool g_gamepadResendNeeded = true;
 static NSUInteger g_lastDriverGeneration = 0;
 static uint64_t g_heartbeatTicks = 0;
+// Uptime of the last gamepad or motion report the driver accepted.
+static CFTimeInterval g_lastDriverPostUptime = 0;
+// The SDL-only keepalive only fills gaps: a report that just went out, or is
+// about to at the packet rate, makes another one a duplicate of a stale sample.
+static const CFTimeInterval kKeepaliveIdleSeconds = 0.05;
+
+static CFTimeInterval daemonUptimeNow() {
+    return (CFTimeInterval)clock_gettime_nsec_np(CLOCK_UPTIME_RAW) / 1.0e9;
+}
 static bool g_findLeftActive = false;
 static bool g_findRightActive = false;
 static CFAbsoluteTime g_findShakeStartLeft = 0;
@@ -527,8 +536,13 @@ static void applySDLOnlyMode(bool enabled) {
     // The client remembers the mode even if the driver is not reachable
     // right now, and applies it when the connection is (re)opened.
     BOOL ok = [g_driverClient setSDLOnlyMode:enabled ? YES : NO];
-    if (ok && enabled && g_haveLastGamepadReport) {
-        [g_driverClient postGamepadReport:g_lastGamepadReport];
+    // Either way the driver has just created fresh, zeroed devices; the next
+    // packet must post the current state even if nothing changed.
+    g_gamepadResendNeeded = true;
+    if (ok && g_haveLastGamepadReport) {
+        if ([g_driverClient postGamepadReport:g_lastGamepadReport]) {
+            g_gamepadResendNeeded = false;
+        }
     }
 
     emitDaemonEvent("sdlOnlyMode", ok
@@ -992,6 +1006,10 @@ static void pollRumbleReport() {
     if (!g_driverClient || !g_bleManager) {
         return;
     }
+    // Nothing to forward rumble to: skip the sixty round trips a second.
+    if (![g_bleManager hasConnectedJoyCon]) {
+        return;
+    }
 
     JoyConRumbleReportData report = {};
     if (![g_driverClient copyLatestRumbleReport:&report]) {
@@ -1064,14 +1082,21 @@ static void sendDualSenseMotion(JoyConSide side) {
     memcpy(report.gyro, counts.gyro, sizeof(report.gyro));
     memcpy(report.accel, counts.accel, sizeof(report.accel));
     report.timestamp = static_cast<uint32_t>(static_cast<uint64_t>(time * 1e6));
-    [g_driverClient postMotionReport:report];
+    if ([g_driverClient postMotionReport:report]) {
+        g_lastDriverPostUptime = daemonUptimeNow();
+    }
 }
 
 static void sendSDLOnlyKeepalive() {
     if (!g_sdlOnlyMode || !g_enableGamepad || !g_driverClient || !g_haveLastGamepadReport) {
         return;
     }
-    [g_driverClient postGamepadReport:g_lastGamepadReport];
+    if (daemonUptimeNow() - g_lastDriverPostUptime < kKeepaliveIdleSeconds) {
+        return;
+    }
+    if ([g_driverClient postGamepadReport:g_lastGamepadReport]) {
+        g_lastDriverPostUptime = daemonUptimeNow();
+    }
 }
 
 static void startRumblePolling() {
@@ -1546,6 +1571,7 @@ void onJoyConData(const std::vector<uint8_t>& buffer, JoyConSide side) {
             if ([g_driverClient postGamepadReport:report]) {
                 lastSentReport = report;
                 g_gamepadResendNeeded = false;
+                g_lastDriverPostUptime = daemonUptimeNow();
             } else {
                 g_gamepadResendNeeded = true;
             }

@@ -1,4 +1,5 @@
 #import "DriverKitClient.h"
+#import "DriverKitErrors.h"
 #import <IOKit/IOKitLib.h>
 #import <IOKit/pwr_mgt/IOPMLib.h>
 #include <time.h>
@@ -86,6 +87,7 @@ static const CFTimeInterval kUserActivityIntervalSeconds = 2.0;
     BOOL _wantsConnection;
     BOOL _sdlOnly;
     int _consecutiveFailures;
+    BOOL _loggedSemanticFailure;   // one log line per connection for rejected requests
     CFTimeInterval _lastConnectAttempt;
     CFTimeInterval _lastUserActivity;
     IOPMAssertionID _userActivityAssertion;
@@ -146,6 +148,7 @@ static const CFTimeInterval kUserActivityIntervalSeconds = 2.0;
     _connection = connection;
     _isRunning = YES;
     _consecutiveFailures = 0;
+    _loggedSemanticFailure = NO;
     _connectionGeneration += 1;
     NSLog(@"[DriverKitClient] ✓ Connected to VirtualJoyConDriver (SDL-only=%d, generation=%lu)",
           _sdlOnly, (unsigned long)_connectionGeneration);
@@ -203,6 +206,15 @@ static const CFTimeInterval kUserActivityIntervalSeconds = 2.0;
         }
         if (connection != _connection) {
             return NO;   // already replaced by another thread
+        }
+        if (!DriverKitErrorMeansDeadConnection(ret)) {
+            // The driver declined this request over a live connection. Say
+            // so once; reopening would not change its answer.
+            if (!_loggedSemanticFailure) {
+                _loggedSemanticFailure = YES;
+                NSLog(@"[DriverKitClient] %s rejected by the driver: 0x%x (connection kept)", operation, ret);
+            }
+            return NO;
         }
         _consecutiveFailures += 1;
         if (_consecutiveFailures == 1) {
