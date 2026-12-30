@@ -15,7 +15,7 @@
 | M5 SDL-only keepalive every 16.7 ms | Fixed: only after 50 ms without an accepted report. |
 | L1 descriptor per report | Fixed: one IOBufferMemoryDescriptor per device, allocated in Start_Impl, reused by every dispatch. |
 | L2 second user client shares state | Fixed: NewUserClient returns kIOReturnExclusiveAccess while a client is live; DualSense counters moved into ivars. |
-| L3 TelemetryStream O_CREAT | Open; the standalone replay workflow relies on it for now. |
+| L3 TelemetryStream O_CREAT | Fixed: a path is accepted only if it is a FIFO or socket unless the caller allows a regular file (`--json-file` does); nothing is created otherwise. |
 | U3 no resend when SDL-only turns off | Fixed. |
 | U10 short packet posts a centred-stick report | Fixed: packets under 0x3E bytes are counted and ignored. |
 | U11 shutdown does not flush the disconnect | Fixed: shutdown waits (bounded, 0.5 s) for every link to report disconnected. |
@@ -23,7 +23,7 @@
 | U2 getReport completes with featureLength | Fixed: completes with the copied count. |
 | U4 wire structs duplicated by hand | Fixed: `Shared/JoyConIPC.h` is included by both sides; version selector (7) logs skew once. |
 | U6 shaper window in samples | Fixed: sized in seconds from the device clock. |
-| U8 control channel polled | Open; replaced by the socket IPC work. |
+| U8 control channel polled | Fixed: the app and daemon speak over a Unix socket (`--socket`); the control file remains only as a dev option. |
 | Latency instrumentation (section 2, item 1) | Done: per-side p50/p99/max of processing time and delivery age in the heartbeat and state JSON. |
 
 Scope: read-only review of the Joy-Con 2 input path from CoreBluetooth notification to virtual HID report, covering `VirtualJoyConDriver/` (dext, 1660 lines read in full), `JoyCon2Mac/DriverKitClient.*`, `JoyCon2Mac/main.mm`, `JoyCon2Mac/TelemetryStream.*`, `JoyCon2Mac/DualSenseMotion.h`, `build_driver.sh`, the entitlements and plists, and the GUI launch path in `JoyCon2MacApp/DaemonBridge.swift`. Files under concurrent edit (`OrientationTracker.h`, `JoyConDecoder.*`, `BLEManager.*`, `MouseEmitter.mm`) were read for call sites only and their in-progress state is not assessed here. No files were modified. Line numbers were re-checked against the tree on 2026-12-29; where a lens note cited a drifted line, the corrected line is used below.
