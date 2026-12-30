@@ -2,7 +2,7 @@
 
 # JoyCon2Mac driver review
 
-## Status (2026-12-30)
+## Status (2026-12-30, updated after the second pass)
 
 | Finding | Status |
 |---|---|
@@ -10,15 +10,21 @@
 | H1 DualSense tail zero (touchpad fingers down, empty battery) | Fixed in `VirtualJoyConDriver.cpp`: tail named, offsets asserted, contacts inactive, battery full. Type-checked, not yet run. |
 | M1 unsynchronized rumble global | Fixed: one atomic word with acquire/release and a CAS loop. |
 | M2 every dext error reopens the connection | Fixed: `DriverKitErrors.h` classifies; only dead-endpoint errors count. Test binary `driverkit_errors_tests`. |
-| M3 rumble polled at 60 Hz | Partly: the poll is skipped while no Joy-Con is connected. Push from the dext still to do. |
+| M3 rumble polled at 60 Hz | Fixed: the dext pushes rumble through an async selector (8) the moment it changes; the poll is a 1 Hz backstop (60 Hz only behind a driver without push, and only while a Joy-Con is connected). |
 | M4 fused-mode back-interpolation lag | Open; see the test pin noted in the finding. |
 | M5 SDL-only keepalive every 16.7 ms | Fixed: only after 50 ms without an accepted report. |
-| L1 descriptor per report | Open. |
-| L2 second user client shares state | Open (rumble state is now at least race-free). |
+| L1 descriptor per report | Fixed: one IOBufferMemoryDescriptor per device, allocated in Start_Impl, reused by every dispatch. |
+| L2 second user client shares state | Fixed: NewUserClient returns kIOReturnExclusiveAccess while a client is live; DualSense counters moved into ivars. |
 | L3 TelemetryStream O_CREAT | Open; the standalone replay workflow relies on it for now. |
 | U3 no resend when SDL-only turns off | Fixed. |
-| U10 short packet posts a centred-stick report | Open. |
-| U11 shutdown does not flush the disconnect | Open. |
+| U10 short packet posts a centred-stick report | Fixed: packets under 0x3E bytes are counted and ignored. |
+| U11 shutdown does not flush the disconnect | Fixed: shutdown waits (bounded, 0.5 s) for every link to report disconnected. |
+| U1 report-ID prefix guessed from data[0] | Fixed: `options & 0xFF` first, length decides ID-byte presence. |
+| U2 getReport completes with featureLength | Fixed: completes with the copied count. |
+| U4 wire structs duplicated by hand | Fixed: `Shared/JoyConIPC.h` is included by both sides; version selector (7) logs skew once. |
+| U6 shaper window in samples | Fixed: sized in seconds from the device clock. |
+| U8 control channel polled | Open; replaced by the socket IPC work. |
+| Latency instrumentation (section 2, item 1) | Done: per-side p50/p99/max of processing time and delivery age in the heartbeat and state JSON. |
 
 Scope: read-only review of the Joy-Con 2 input path from CoreBluetooth notification to virtual HID report, covering `VirtualJoyConDriver/` (dext, 1660 lines read in full), `JoyCon2Mac/DriverKitClient.*`, `JoyCon2Mac/main.mm`, `JoyCon2Mac/TelemetryStream.*`, `JoyCon2Mac/DualSenseMotion.h`, `build_driver.sh`, the entitlements and plists, and the GUI launch path in `JoyCon2MacApp/DaemonBridge.swift`. Files under concurrent edit (`OrientationTracker.h`, `JoyConDecoder.*`, `BLEManager.*`, `MouseEmitter.mm`) were read for call sites only and their in-progress state is not assessed here. No files were modified. Line numbers were re-checked against the tree on 2026-12-29; where a lens note cited a drifted line, the corrected line is used below.
 
