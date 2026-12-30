@@ -51,7 +51,8 @@ xcrun --sdk driverkit iig \
     -x c++ \
     -std=c++17 \
     -D__IIG=1 \
-    -isysroot "$DRIVERKIT_SDK"
+    -isysroot "$DRIVERKIT_SDK" \
+    -I Shared
 
 mkdir -p "$GENERATED_DIR/local.joycon2mac.driver"
 cp "$GENERATED_DIR/VirtualJoyConDriver.h" "$GENERATED_DIR/local.joycon2mac.driver/VirtualJoyConDriver.h"

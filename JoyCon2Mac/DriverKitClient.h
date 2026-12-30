@@ -3,59 +3,39 @@
 
 #import <Foundation/Foundation.h>
 
-// Structs mapping to the DriverKit .iig structs
-struct JoyConReportData {
-    uint32_t buttons;
-    uint8_t dpad;
-    int16_t stickLX;
-    int16_t stickLY;
-    int16_t stickRX;
-    int16_t stickRY;
-    uint8_t triggerL;
-    uint8_t triggerR;
-};
-
-// Motion for the DualSense device only, already in its axes and units: gyro in
-// 1/16 deg/s, accelerometer in 1/8192 G, time in microseconds.
-struct JoyConMotionReportData {
-    int16_t gyro[3];
-    int16_t accel[3];
-    uint32_t timestamp;
-};
-
-struct JoyConMouseReportData {
-    uint8_t buttons; // Left=1, Right=2, Middle=4, Back=8, Forward=16
-    int16_t deltaX;
-    int16_t deltaY;
-    int8_t scroll;
-};
-
-struct JoyConKeyboardReportData {
-    uint8_t modifiers;
-    uint8_t reserved;
-    uint8_t keys[6];
-};
-
-struct JoyConNFCReportData {
-    uint8_t status;
-    uint8_t tagId[7];
-    uint8_t payload[32];
-};
-
-struct JoyConRumbleReportData {
-    uint8_t lowFrequency;
-    uint8_t highFrequency;
-    uint8_t active;
-    uint8_t reserved;
-    uint32_t sequence;
-};
-
-struct JoyConHIDModeData {
-    uint8_t sdlOnly;
-    uint8_t reserved[3];
-};
+// The wire structs and selector numbers are shared with the dext; one header,
+// no hand-kept copy on either side.
+#include "JoyConIPC.h"
 
 @interface DriverKitClient : NSObject
+
+// Rumble pushed by the driver the moment a game changes it. The block runs
+// on the main queue. The 60 Hz poll becomes a once-a-second backstop once a
+// callback is set.
+//
+// Semantics:
+//   * The push is registered on the live connection when the callback is set
+//     and again after every reopen; nothing else is needed on a reconnect.
+//   * The driver delivers the current value once right after registration,
+//     so the block fires at connect time with whatever the driver last
+//     published (dedupe on `sequence`, as the poll path already does).
+//   * A driver without the push (IPC version 1) never calls the block;
+//     check `rumblePushActive` to decide the poll cadence.
+//   * Passing nil stops delivery to the block. The driver keeps pushing to
+//     the connection, which is cheap, until the connection closes.
+//   * copyLatestRumbleReport: keeps working and remains the lossless
+//     backstop: the push is a wake, the copy is the authority.
+- (void)setRumbleCallback:(void (^)(struct JoyConRumbleReportData report))callback;
+
+// YES while the live connection delivers rumble pushes to the callback.
+// Drops to NO when the connection closes and comes back after a reopen that
+// registered successfully. Read it after a connectionGeneration change.
+@property (nonatomic, assign, readonly) BOOL rumblePushActive;
+
+// The IPC version the connected driver speaks (kJoyConIPCVersion is ours).
+// 0 while disconnected; 1 for a driver older than the version query. A
+// mismatch is logged once per connection and never reopens the connection.
+@property (nonatomic, assign, readonly) uint32_t driverIPCVersion;
 
 @property (nonatomic, assign, readonly) BOOL isRunning;
 
