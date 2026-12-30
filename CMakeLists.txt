@@ -38,6 +38,7 @@ if(CMAKE_GENERATOR STREQUAL "Xcode")
 
     target_include_directories(VirtualJoyConDriver PRIVATE
         ${CMAKE_CURRENT_SOURCE_DIR}/build/generated
+        ${CMAKE_CURRENT_SOURCE_DIR}/Shared
     )
 
     target_link_libraries(VirtualJoyConDriver
@@ -105,6 +106,7 @@ set(SOURCES
     JoyCon2Mac/PairingManager.mm
     JoyCon2Mac/DriverKitClient.mm
     JoyCon2Mac/MouseEmitter.mm
+    JoyCon2Mac/DaemonSocket.mm
 )
 
 set_source_files_properties(
@@ -113,6 +115,7 @@ set_source_files_properties(
     JoyCon2Mac/PairingManager.mm
     JoyCon2Mac/DriverKitClient.mm
     JoyCon2Mac/MouseEmitter.mm
+    JoyCon2Mac/DaemonSocket.mm
     PROPERTIES COMPILE_FLAGS "-fobjc-arc"
 )
 
@@ -128,11 +131,13 @@ set(HEADERS
     JoyCon2Mac/GyroStickShaper.h
     JoyCon2Mac/OrientationTracker.h
     JoyCon2Mac/DualSenseMotion.h
+    JoyCon2Mac/DaemonSocket.h
 )
 
 add_executable(joycon2mac ${SOURCES} ${HEADERS})
 
 target_include_directories(joycon2mac PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/Shared
     ${CMAKE_CURRENT_SOURCE_DIR}/JoyCon2Mac
 )
 
@@ -167,6 +172,7 @@ if(BUILD_TESTING)
     )
     target_include_directories(joycon_decoder_tests PRIVATE
         ${CMAKE_CURRENT_SOURCE_DIR}/JoyCon2Mac
+        ${CMAKE_CURRENT_SOURCE_DIR}/Shared
     )
     add_test(NAME joycon_decoder_tests COMMAND joycon_decoder_tests)
 
@@ -176,6 +182,7 @@ if(BUILD_TESTING)
     )
     target_include_directories(nfc_protocol_tests PRIVATE
         ${CMAKE_CURRENT_SOURCE_DIR}/JoyCon2Mac
+        ${CMAKE_CURRENT_SOURCE_DIR}/Shared
     )
     add_test(NAME nfc_protocol_tests COMMAND nfc_protocol_tests)
 
@@ -186,6 +193,7 @@ if(BUILD_TESTING)
     )
     target_include_directories(nfc_reader_tests PRIVATE
         ${CMAKE_CURRENT_SOURCE_DIR}/JoyCon2Mac
+        ${CMAKE_CURRENT_SOURCE_DIR}/Shared
     )
     add_test(NAME nfc_reader_tests COMMAND nfc_reader_tests)
 
@@ -195,6 +203,7 @@ if(BUILD_TESTING)
     )
     target_include_directories(telemetry_stream_tests PRIVATE
         ${CMAKE_CURRENT_SOURCE_DIR}/JoyCon2Mac
+        ${CMAKE_CURRENT_SOURCE_DIR}/Shared
     )
     add_test(NAME telemetry_stream_tests COMMAND telemetry_stream_tests)
 
@@ -203,6 +212,7 @@ if(BUILD_TESTING)
     )
     target_include_directories(dualsense_motion_tests PRIVATE
         ${CMAKE_CURRENT_SOURCE_DIR}/JoyCon2Mac
+        ${CMAKE_CURRENT_SOURCE_DIR}/Shared
     )
     add_test(NAME dualsense_motion_tests COMMAND dualsense_motion_tests)
 
@@ -211,6 +221,7 @@ if(BUILD_TESTING)
     )
     target_include_directories(gyro_stick_shaper_tests PRIVATE
         ${CMAKE_CURRENT_SOURCE_DIR}/JoyCon2Mac
+        ${CMAKE_CURRENT_SOURCE_DIR}/Shared
     )
     add_test(NAME gyro_stick_shaper_tests COMMAND gyro_stick_shaper_tests)
 
@@ -219,6 +230,7 @@ if(BUILD_TESTING)
     )
     target_include_directories(orientation_tracker_tests PRIVATE
         ${CMAKE_CURRENT_SOURCE_DIR}/JoyCon2Mac
+        ${CMAKE_CURRENT_SOURCE_DIR}/Shared
     )
     add_test(NAME orientation_tracker_tests COMMAND orientation_tracker_tests)
 
@@ -227,8 +239,32 @@ if(BUILD_TESTING)
     )
     target_include_directories(driverkit_errors_tests PRIVATE
         ${CMAKE_CURRENT_SOURCE_DIR}/JoyCon2Mac
+        ${CMAKE_CURRENT_SOURCE_DIR}/Shared
     )
     add_test(NAME driverkit_errors_tests COMMAND driverkit_errors_tests)
+
+    add_executable(capture_fixture_tests
+        tests/CaptureFixtureTests.cpp
+        JoyCon2Mac/JoyConDecoder.cpp
+    )
+    target_include_directories(capture_fixture_tests PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/JoyCon2Mac
+        ${CMAKE_CURRENT_SOURCE_DIR}/Shared
+    )
+    target_compile_definitions(capture_fixture_tests PRIVATE
+        JOYCON_FIXTURES_DIR="${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures"
+    )
+    add_test(NAME capture_fixture_tests COMMAND capture_fixture_tests)
+
+    add_executable(daemon_socket_tests
+        tests/DaemonSocketTests.cpp
+        JoyCon2Mac/TelemetryStream.cpp
+    )
+    target_include_directories(daemon_socket_tests PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/JoyCon2Mac
+        ${CMAKE_CURRENT_SOURCE_DIR}/Shared
+    )
+    add_test(NAME daemon_socket_tests COMMAND daemon_socket_tests)
 endif()
 
 message(STATUS "Building JoyCon2Mac - Phases 1-5")
