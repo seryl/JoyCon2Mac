@@ -60,6 +60,16 @@ struct MouseData {
     uint16_t distance;  // IR distance to surface
 };
 
+// Magnetometer sample, raw counts in the body frame. The scale is not known
+// and does not matter for a heading: only the direction of the field and the
+// ratio to its usual strength are used.
+struct MagnetometerData {
+    int16_t x = 0;
+    int16_t y = 0;
+    int16_t z = 0;
+    bool valid = false;   // report long enough and not all zero
+};
+
 struct BatteryData {
     float voltage = 0.0f;      // volts
     float current = 0.0f;      // milliamps
@@ -100,6 +110,12 @@ constexpr float kGyroDegreesPerSecondPerCount = 2000.0f / 32768.0f;
 constexpr double kGyroLegacyScaleRatio = (2000.0 / 32768.0) / (360.0 / 48000.0);
 
 MotionData DecodeMotion(const std::vector<uint8_t>& buffer, JoyConSide side);
+
+// Magnetometer X/Y/Z at 0x19/0x1B/0x1D, little-endian int16, just before the
+// battery voltage at 0x1F. (joycon2cpp's table lists it at 0x16, but that
+// table also puts the voltage at 0x1C; everything in that region is three
+// bytes earlier there than in the packets this daemon receives.)
+MagnetometerData DecodeMagnetometer(const std::vector<uint8_t>& buffer);
 
 // Optical mouse sensor
 MouseData DecodeMouse(const std::vector<uint8_t>& buffer);

@@ -206,6 +206,20 @@ MotionData DecodeMotion(const std::vector<uint8_t>& buffer, JoyConSide side) {
     return motion;
 }
 
+MagnetometerData DecodeMagnetometer(const std::vector<uint8_t>& buffer) {
+    MagnetometerData mag;
+    if (buffer.size() < 0x1F) {
+        return mag;
+    }
+    mag.x = to_signed_16(buffer[0x19], buffer[0x1A]);
+    mag.y = to_signed_16(buffer[0x1B], buffer[0x1C]);
+    mag.z = to_signed_16(buffer[0x1D], buffer[0x1E]);
+    // A controller whose magnetometer is off, or a short report padded with
+    // zeros, reads exactly zero on all three axes; a live sensor never does.
+    mag.valid = (mag.x | mag.y | mag.z) != 0;
+    return mag;
+}
+
 MouseData DecodeMouse(const std::vector<uint8_t>& buffer) {
     if (buffer.size() < 0x18) {
         return { 0, 0, 0 };

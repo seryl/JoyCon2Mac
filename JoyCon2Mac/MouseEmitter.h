@@ -200,7 +200,8 @@ typedef struct {
                      side:(JoyConSide)side
               buttonState:(uint32_t)buttonState
              stickReading:(StickData)stickReading
-             deviceMillis:(uint32_t)deviceMillis;   // bytes 0-3 of the input report
+             deviceMillis:(uint32_t)deviceMillis
+             magnetometer:(MagnetometerData)magnetometer;   // bytes 0-3 of the input report
 
 - (StickData)composeGyroRightStickWithPhysical:(StickData)physicalStick;
 

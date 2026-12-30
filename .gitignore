@@ -42,3 +42,6 @@ __pycache__/
 # Logs
 *.log
 joycon1 ref projects/
+
+# Test builds
+build-*/

@@ -49,6 +49,10 @@ enum JoyConPose {
 /// taken to be pointing straight ahead. One per Joy-Con, because each one's
 /// heading starts and drifts on its own.
 ///
+/// While the daemon reports the heading as held by the magnetometer there is no
+/// drift to follow, and following would turn a real 10 degree offset into zero;
+/// then only the first report and an explicit reset move straight ahead.
+///
 /// A class that views do not observe: it changes with every report, and the
 /// report itself already redraws the view.
 final class HeadingReference {
@@ -74,7 +78,8 @@ final class HeadingReference {
     }
 
     /// Takes one report, nil when the Joy-Con stopped sending. `time` in seconds.
-    func update(_ q: simd_quatd?, at time: Double) {
+    /// `stabilized` is the daemon's word that the magnetometer holds the heading.
+    func update(_ q: simd_quatd?, at time: Double, stabilized: Bool = false) {
         guard let q else { return reset() }
         let heading = JoyConPose.heading(of: q)
         let step = min(max(time - lastTime, 0), 0.1)
@@ -82,6 +87,11 @@ final class HeadingReference {
         guard let zero, let anchor else {
             self.zero = zero ?? heading
             anchor = (q, time)
+            return
+        }
+        if stabilized {
+            // No drift to follow. Start the stillness clock again afterwards.
+            self.anchor = (q, time)
             return
         }
         let turned = 2 * acos(min(1, abs(simd_dot(anchor.pose.vector, q.vector))))

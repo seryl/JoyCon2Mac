@@ -153,9 +153,29 @@ void TestGyroScale() {
     Expect(std::fabs(kGyroLegacyScaleRatio - 8.138) < 0.001, "legacy ratio is ~8.14");
 }
 
+void TestMagnetometerLayout() {
+    std::vector<uint8_t> report(0x40, 0);
+    // Poison the joycon2cpp offsets (0x16..0x1B) so a return to that table fails.
+    report[0x16] = 0x11; report[0x17] = 0x22; report[0x18] = 0x33;
+    report[0x19] = 0x34; report[0x1A] = 0x12;   // +0x1234
+    report[0x1B] = 0x00; report[0x1C] = 0x80;   // -32768
+    report[0x1D] = 0xFF; report[0x1E] = 0xFF;   // -1
+    report[0x1F] = 0xD0; report[0x20] = 0x0D;   // battery voltage, must not be read as Z
+
+    const MagnetometerData mag = DecodeMagnetometer(report);
+    Expect(mag.valid, "a live magnetometer is valid");
+    Expect(mag.x == 0x1234, "magnetometer X at 0x19..0x1A little-endian");
+    Expect(mag.y == -32768, "magnetometer Y at 0x1B..0x1C is signed");
+    Expect(mag.z == -1, "magnetometer Z at 0x1D..0x1E");
+
+    Expect(!DecodeMagnetometer(std::vector<uint8_t>(0x1E, 0xFF)).valid, "a report ending before 0x1F has no magnetometer");
+    Expect(!DecodeMagnetometer(std::vector<uint8_t>(0x40, 0)).valid, "all-zero axes mean the sensor is off");
+}
+
 } // namespace
 
 int main() {
+    TestMagnetometerLayout();
     TestCommonReportBatteryLayout();
     TestUnavailableCurrentAndPositiveTemperature();
     TestBatteryPercentageAnchors();

@@ -135,6 +135,135 @@ void TestTiltFollowsGravityAtRest() {
     Check(error < 1, "slow tilt", error);
 }
 
+// Plays a motion with a magnetometer. The Earth's field is 500 counts at a
+// 50 degree dip, pointing +Y (away from the user); the controller's own
+// offset is larger than the field, as the rumble magnets make it. `gyroBias`
+// is a zero-rate error left after calibration, deg/s per axis, and
+// `fieldScale(t)` scales the Earth's field (a nearby magnet or steel desk).
+// Returns the final pose error in degrees.
+struct MagOptions {
+    bool magnetometer = true;
+    double gyroBias[3] = {0, 0, 0};
+    std::function<double(double)> fieldScale = [](double) { return 1.0; };
+};
+double PlayMag(OrientationTracker &tracker, const std::function<Quat(double)> &path, double seconds,
+               const MagOptions &options) {
+    const double dt = 0.03, h = 1e-4;
+    const Vec field = {0, 500 * std::cos(50 * M_PI / 180), -500 * std::sin(50 * M_PI / 180)};
+    const Vec offset = {900, -400, 250};
+    const int steps = static_cast<int>(std::lround(seconds / dt));
+    for (int i = 0; i <= steps; ++i) {
+        const double t = i * dt;
+        Quat d = Mul(Conj(path(t - h)), path(t + h));
+        if (d.w < 0) d = {-d.w, -d.x, -d.y, -d.z};
+        const double k = 2.0 / (2 * h) * 180.0 / M_PI;
+        const Vec up = Rotate(Conj(path(t)), {0, 0, 1});
+        const double step = i ? dt : 0;
+        tracker.update(d.x * k + options.gyroBias[0], d.y * k + options.gyroBias[1],
+                       d.z * k + options.gyroBias[2], up.x, up.y, up.z, step);
+        if (options.magnetometer) {
+            const double scale = options.fieldScale(t);
+            const Vec body = Rotate(Conj(path(t)), {field.x * scale, field.y * scale, field.z * scale});
+            // Two counts of noise, alternating so it averages out like a sensor's.
+            const double noise = (i % 2 ? 2 : -2);
+            tracker.updateMagnetometer(body.x + offset.x + noise, body.y + offset.y - noise,
+                                       body.z + offset.z + noise, step);
+        }
+    }
+    return AngleBetween(Of(tracker), path(steps * dt));
+}
+
+// A player aiming: tilting and turning a little all the time, never at rest.
+Quat Aiming(double s) {
+    return Pose(20 + 25 * std::sin(2 * M_PI * s / 4), 10 * std::sin(2 * M_PI * s / 3),
+                30 * std::sin(2 * M_PI * s / 7));
+}
+
+void TestMagnetometerRemovesGyroDrift() {
+    // Half a degree per second left on the yaw axis: a minute of aiming is
+    // thirty degrees off without the magnetometer, and under two with it.
+    MagOptions drift;
+    drift.gyroBias[2] = 0.5;
+    drift.gyroBias[0] = 0.3;
+    OrientationTracker without;
+    MagOptions gyroOnly = drift;
+    gyroOnly.magnetometer = false;
+    const double errorWithout = PlayMag(without, Aiming, 60, gyroOnly);
+    Check(errorWithout > 10, "gyro alone must drift in this test", errorWithout);
+    OrientationTracker with;
+    const double errorWith = PlayMag(with, Aiming, 60, drift);
+    Check(with.magnetometerCalibrated(), "aiming calibrates the magnetometer", 0);
+    Check(with.headingStabilized(), "heading is steered by the magnetometer", 0);
+    Check(errorWith < 2, "magnetometer holds the heading", errorWith);
+}
+
+void TestMagnetometerIgnoresDisturbance() {
+    // A magnet doubles the field for five seconds in the middle. The heading
+    // must not follow it, and must still be right at the end.
+    OrientationTracker t;
+    MagOptions options;
+    options.fieldScale = [](double s) { return s > 20 && s < 25 ? 2.0 : 1.0; };
+    PlayMag(t, Aiming, 20, options);
+    Check(t.magnetometerCalibrated(), "calibrated before the disturbance", 0);
+    OrientationTracker control = t;
+    MagOptions clean;
+    const double during = PlayMag(t, [](double s) { return Aiming(20 + s); }, 5, [&] {
+        MagOptions o;
+        o.fieldScale = [](double) { return 2.0; };
+        return o;
+    }());
+    Check(during < 1.5, "a disturbed field is left out", during);
+    Check(!t.headingStabilized(), "a disturbed sample does not count as stabilised", 0);
+    const double after = PlayMag(t, [](double s) { return Aiming(25 + s); }, 10, clean);
+    Check(after < 1.5, "steady again once the magnet is gone", after);
+    (void)control;
+}
+
+void TestMagnetometerRefitsAfterTheFieldChanges() {
+    // Moving to a desk where the field is weaker for good: after ten seconds
+    // of refusing samples the fit starts over, and the heading is held again
+    // from the new field.
+    OrientationTracker t;
+    MagOptions options;
+    PlayMag(t, Aiming, 20, options);
+    MagOptions weaker;
+    weaker.fieldScale = [](double) { return 0.6; };
+    PlayMag(t, [](double s) { return Aiming(20 + s); }, 8, weaker);
+    Check(!t.headingStabilized(), "still refusing the new field after eight seconds", 0);
+    weaker.gyroBias[2] = 0.5;
+    const double error = PlayMag(t, [](double s) { return Aiming(28 + s); }, 40, weaker);
+    Check(t.magnetometerCalibrated(), "calibrated again on the new field", 0);
+    Check(t.headingStabilized(), "holding the heading again", 0);
+    Check(error < 6, "drift is bounded again after the refit", error);
+}
+
+void TestMagnetometerNeedsTurningToCalibrate() {
+    // Flat on the table, turning about Z only, the field's vertical part and
+    // the offset's cannot be told apart: no calibration, and the gyro-only
+    // behaviour is unchanged (the turn is still tracked).
+    OrientationTracker t;
+    MagOptions options;
+    const double error = PlayMag(t, [](double s) { return Pose(0, 0, 40 * std::sin(2 * M_PI * s / 5)); }, 30, options);
+    Check(!t.magnetometerCalibrated(), "turning about one axis does not calibrate", 0);
+    Check(!t.headingStabilized(), "not stabilised without calibration", 0);
+    Check(error < 1, "gyro tracking unchanged without calibration", error);
+}
+
+void TestMagnetometerAtRestIsHarmless() {
+    OrientationTracker t;
+    MagOptions options;
+    options.gyroBias[2] = 0.5;
+    const double error = PlayMag(t, [](double) { return Pose(30, 0, 0); }, 20, options);
+    Check(error < 0.5, "no motion, no change", error);
+    Check(std::isfinite(t.w()) && std::isfinite(t.z()), "finite at rest", t.w());
+}
+
+void TestMagnetometerBeforeTrackingIsIgnored() {
+    OrientationTracker t;
+    t.updateMagnetometer(100, 200, 300, 0.03);
+    Check(!t.valid() && !t.magnetometerCalibrated(), "magnetometer alone does not start tracking", 0);
+}
+
 void TestNoDataStaysInvalid() {
     OrientationTracker t;
     t.update(0, 0, 0, 0, 0, 0, 0.03);
@@ -153,6 +282,12 @@ int main() {
     TestSlowTurnIsNotRest();
     TestTiltFollowsGravityAtRest();
     TestNoDataStaysInvalid();
+    TestMagnetometerRemovesGyroDrift();
+    TestMagnetometerIgnoresDisturbance();
+    TestMagnetometerRefitsAfterTheFieldChanges();
+    TestMagnetometerNeedsTurningToCalibrate();
+    TestMagnetometerAtRestIsHarmless();
+    TestMagnetometerBeforeTrackingIsIgnored();
     std::cout << "OrientationTracker tests passed\n";
     return 0;
 }

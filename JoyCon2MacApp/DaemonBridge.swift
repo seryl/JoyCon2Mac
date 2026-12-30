@@ -38,6 +38,13 @@ struct ControllerState: Identifiable {
     /// Body-to-world orientation quaternion tracked by the daemon, as
     /// (x, y, z, w). Nil until the Joy-Con has sent motion data.
     var orientation: SIMD4<Double>? = nil
+    /// Raw magnetometer counts (x, y, z). Nil when the report has none.
+    var magnetometer: SIMD3<Double>? = nil
+    /// The daemon has solved the field and the controller's own offset.
+    var magnetometerCalibrated: Bool = false
+    /// The heading is currently being held by the magnetometer, so the view
+    /// must not recenter it on its own.
+    var headingStabilized: Bool = false
     var mouseX: Int16
     var mouseY: Int16
     var mouseDistance: Int16
@@ -945,6 +952,11 @@ class DaemonBridge: ObservableObject {
         return (q * q).sum() > 0.5 ? q : nil
     }
 
+    private func magnetometerValue(from object: [String: Any]) -> SIMD3<Double>? {
+        guard (object["magValid"] as? NSNumber)?.boolValue ?? false else { return nil }
+        return SIMD3(doubleValue(object["magX"]), doubleValue(object["magY"]), doubleValue(object["magZ"]))
+    }
+
     private func buildControllerState(from object: [String: Any]) -> ControllerState {
         let side = stringValue(object["side"], default: "left")
         let normalizedSide = side == "right" ? "right" : "left"
@@ -991,6 +1003,9 @@ class DaemonBridge: ObservableObject {
             accelY: doubleValue(object["accelY"]),
             accelZ: doubleValue(object["accelZ"]),
             orientation: orientationValue(from: object),
+            magnetometer: magnetometerValue(from: object),
+            magnetometerCalibrated: (object["magCalibrated"] as? NSNumber)?.boolValue ?? false,
+            headingStabilized: (object["headingStabilized"] as? NSNumber)?.boolValue ?? false,
             mouseX: int16Value(object["mouseX"]),
             mouseY: int16Value(object["mouseY"]),
             mouseDistance: int16Value(object["mouseDistance"]),

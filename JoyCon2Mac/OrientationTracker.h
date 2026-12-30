@@ -39,7 +39,48 @@ public:
     static constexpr double kRestSeconds = 0.5;
     static constexpr double kRestAverageTime = 0.3;   // seconds
 
+    // Magnetometer. The raw field is the Earth's field turned into the body
+    // frame plus a constant offset from the controller's own magnets (the
+    // rumble motors are stronger than the Earth). Both are solved for from
+    // the gyro: for a sample m with body-to-world rotation R,
+    //   m = R^T B + b
+    // with B the field in the world frame and b the offset, both constant.
+    // That is linear in (B, b), so a running least-squares fit over the
+    // recent samples gives both once the controller has turned enough for
+    // them to be told apart. From then on the horizontal direction of R(m-b)
+    // is compared with B's and the heading steered towards it, so the drift
+    // that the gyro collects while moving is taken out again.
+    //
+    // How long the fit remembers. Shorter follows an offset that changes
+    // (temperature, a magnet put down nearby); longer averages more noise.
+    static constexpr double kMagFitSeconds = 30.0;
+    // Samples (after forgetting) before the fit is used at all.
+    static constexpr double kMagMinSamples = 60.0;
+    // The fit can only separate B from b along axes the controller has turned
+    // about: the smallest eigenvalue of I - mean(R) mean(R)^T must exceed this.
+    // Flat on a table turning only about Z never reaches it along Z, and then
+    // the magnetometer is left out; the heading keeps its gyro behaviour.
+    static constexpr double kMagObservability = 0.05;
+    // A sample whose strength is this far from the fitted field is a magnet or
+    // a steel desk, not the Earth, and is not used for the heading.
+    static constexpr double kMagStrengthTolerance = 0.25;
+    // Below this fraction of the field strength the horizontal part has no
+    // usable direction (the field points nearly straight up or down).
+    static constexpr double kMagMinHorizontal = 0.2;
+    // Once calibrated, samples outside the strength tolerance are kept out of
+    // the fit as well, or a magnet held nearby for a few seconds would teach
+    // it a wrong offset. If nothing has passed for this long the field really
+    // has changed (another desk, another room): the fit starts over.
+    static constexpr double kMagRefitSeconds = 10.0;
+    // How quickly the heading is pulled onto the magnetometer's. A zero-rate
+    // error of e deg/s on the gyro leaves e times this much heading error.
+    static constexpr double kMagHeadingTimeConstant = 1.0;   // seconds
+
     bool valid() const { return valid_; }
+    // True while the magnetometer is calibrated and the latest sample was
+    // used to steer the heading. False means gyro only, as without a sensor.
+    bool headingStabilized() const { return magLocked_; }
+    bool magnetometerCalibrated() const { return magCalibrated_; }
     double w() const { return w_; }
     double x() const { return x_; }
     double y() const { return y_; }
@@ -80,6 +121,126 @@ public:
         lastX_ = gx;
         lastY_ = gy;
         lastZ_ = gz;
+    }
+
+    // Magnetometer in raw counts, body frame, from the same report as the
+    // update() just before it; dt as for update(). Does nothing until
+    // tracking is valid, and nothing until enough turning has calibrated it.
+    void updateMagnetometer(double mx, double my, double mz, double dt) {
+        magLocked_ = false;
+        if (!valid_ || !std::isfinite(mx) || !std::isfinite(my) || !std::isfinite(mz)) return;
+
+        // Body-to-world rotation of the current orientation.
+        double R[3][3];
+        rotation(R);
+
+        // With a calibration in hand, a sample of the wrong strength is a
+        // disturbance: it is neither fitted nor steered by.
+        if (magCalibrated_) {
+            const double strength = length(magField_[0], magField_[1], magField_[2]);
+            const double measured = length(mx - magOffset_[0], my - magOffset_[1], mz - magOffset_[2]);
+            if (std::fabs(measured - strength) > kMagStrengthTolerance * strength) {
+                magRejectedSeconds_ += dt > 0 ? dt : 0;
+                if (magRejectedSeconds_ >= kMagRefitSeconds) resetMagnetometerFit();
+                return;
+            }
+            magRejectedSeconds_ = 0;
+        }
+
+        // Forget, then add this sample to the normal equations. Only their
+        // sums are kept: with A = [R^T I], A^T A = [[I R],[R^T I]].
+        if (dt > 0) {
+            const double keep = std::exp(-dt / kMagFitSeconds);
+            magWeight_ *= keep;
+            for (int i = 0; i < 3; ++i) {
+                magSumM_[i] *= keep;
+                magSumRM_[i] *= keep;
+                for (int j = 0; j < 3; ++j) magSumR_[i][j] *= keep;
+            }
+        }
+        magWeight_ += 1;
+        const double m[3] = {mx, my, mz};
+        for (int i = 0; i < 3; ++i) {
+            magSumM_[i] += m[i];
+            double rm = 0;
+            for (int j = 0; j < 3; ++j) {
+                magSumR_[i][j] += R[i][j];
+                rm += R[i][j] * m[j];
+            }
+            magSumRM_[i] += rm;
+        }
+        if (magWeight_ < kMagMinSamples) return;
+
+        // Eliminate b: with W the weight, S = sum R, s = sum m, t = sum R m,
+        //   (W I - S S^T / W) B = t - S s / W,   b = (s - S^T B) / W.
+        const double W = magWeight_;
+        double M[3][3], r[3];
+        for (int i = 0; i < 3; ++i) {
+            double Ss = 0;
+            for (int j = 0; j < 3; ++j) {
+                double SSt = 0;
+                for (int k = 0; k < 3; ++k) SSt += magSumR_[i][k] * magSumR_[j][k];
+                M[i][j] = (i == j ? W : 0) - SSt / W;
+                Ss += magSumR_[i][j] * magSumM_[j];
+            }
+            r[i] = magSumRM_[i] - Ss / W;
+        }
+        // Observable only if M/W - delta I is still positive definite.
+        double test[3][3], L[3][3];
+        for (int i = 0; i < 3; ++i)
+            for (int j = 0; j < 3; ++j) test[i][j] = M[i][j] / W - (i == j ? kMagObservability : 0);
+        if (!cholesky(test, L) || !cholesky(M, L)) {
+            magCalibrated_ = false;
+            return;
+        }
+        double B[3];
+        solveCholesky(L, r, B);
+        double b[3];
+        for (int i = 0; i < 3; ++i) {
+            double StB = 0;
+            for (int k = 0; k < 3; ++k) StB += magSumR_[k][i] * B[k];
+            b[i] = (magSumM_[i] - StB) / W;
+        }
+        const double strength = length(B[0], B[1], B[2]);
+        if (!(strength > 0) || !std::isfinite(strength)) {
+            magCalibrated_ = false;
+            return;
+        }
+        magCalibrated_ = true;
+        // The world frame's heading zero is wherever the Joy-Con pointed
+        // first, so the field's horizontal direction is fixed the first time
+        // it is solved. Later fits only update the offset, the strength and
+        // the dip. Letting the direction follow the fit would let it follow
+        // the gyro's drift too, since every later fit is taken in the frame
+        // the drift has already turned: the heading would creep away at the
+        // speed the fit forgets.
+        const double horizontal = std::hypot(B[0], B[1]);
+        if (!magReferenceSet_) {
+            if (horizontal < kMagMinHorizontal * strength) {
+                magCalibrated_ = false;
+                return;
+            }
+            magReferenceHeading_ = std::atan2(B[1], B[0]);
+            magReferenceSet_ = true;
+        }
+        B[0] = horizontal * std::cos(magReferenceHeading_);
+        B[1] = horizontal * std::sin(magReferenceHeading_);
+        for (int i = 0; i < 3; ++i) { magField_[i] = B[i]; magOffset_[i] = b[i]; }
+
+        // Steer the heading: compare the horizontal direction of this sample
+        // in the world frame with the field's.
+        const double d[3] = {mx - b[0], my - b[1], mz - b[2]};
+        const double measured = length(d[0], d[1], d[2]);
+        if (std::fabs(measured - strength) > kMagStrengthTolerance * strength) return;
+        const double wx = R[0][0] * d[0] + R[0][1] * d[1] + R[0][2] * d[2];
+        const double wy = R[1][0] * d[0] + R[1][1] * d[1] + R[1][2] * d[2];
+        if (std::hypot(wx, wy) < kMagMinHorizontal * strength
+            || std::hypot(B[0], B[1]) < kMagMinHorizontal * strength) return;
+        // Angle that turns the sample onto the field, about world up.
+        const double error = std::atan2(wx * B[1] - wy * B[0], wx * B[0] + wy * B[1]);
+        const double amount = dt > 0 ? 1.0 - std::exp(-dt / kMagHeadingTimeConstant) : 0.0;
+        turnHeading(error * amount);
+        magLocked_ = true;
     }
 
 private:
@@ -142,6 +303,60 @@ private:
             cw * z_ + cx * y_ - cy * x_);
     }
 
+    // Forgets the fit but not the heading reference: the frame is still the
+    // one the reference was taken in, give or take the drift since.
+    void resetMagnetometerFit() {
+        magWeight_ = 0;
+        for (int i = 0; i < 3; ++i) {
+            magSumM_[i] = magSumRM_[i] = 0;
+            for (int j = 0; j < 3; ++j) magSumR_[i][j] = 0;
+        }
+        magCalibrated_ = false;
+        magRejectedSeconds_ = 0;
+    }
+
+    // Body-to-world rotation matrix of the current quaternion.
+    void rotation(double R[3][3]) const {
+        R[0][0] = 1 - 2 * (y_ * y_ + z_ * z_); R[0][1] = 2 * (x_ * y_ - w_ * z_); R[0][2] = 2 * (x_ * z_ + w_ * y_);
+        R[1][0] = 2 * (x_ * y_ + w_ * z_); R[1][1] = 1 - 2 * (x_ * x_ + z_ * z_); R[1][2] = 2 * (y_ * z_ - w_ * x_);
+        R[2][0] = 2 * (x_ * z_ - w_ * y_); R[2][1] = 2 * (y_ * z_ + w_ * x_); R[2][2] = 1 - 2 * (x_ * x_ + y_ * y_);
+    }
+
+    // Turns the orientation by `angle` radians about world up, left positive.
+    void turnHeading(double angle) {
+        const double cw = std::cos(angle * 0.5), cz = std::sin(angle * 0.5);
+        set(cw * w_ - cz * z_, cw * x_ - cz * y_, cw * y_ + cz * x_, cw * z_ + cz * w_);
+    }
+
+    // L L^T = M for a symmetric M; false unless M is positive definite.
+    static bool cholesky(const double M[3][3], double L[3][3]) {
+        const double a = M[0][0];
+        if (!(a > 0)) return false;
+        L[0][0] = std::sqrt(a);
+        L[1][0] = M[1][0] / L[0][0];
+        L[2][0] = M[2][0] / L[0][0];
+        const double b = M[1][1] - L[1][0] * L[1][0];
+        if (!(b > 0)) return false;
+        L[1][1] = std::sqrt(b);
+        L[2][1] = (M[2][1] - L[2][0] * L[1][0]) / L[1][1];
+        const double c = M[2][2] - L[2][0] * L[2][0] - L[2][1] * L[2][1];
+        if (!(c > 0)) return false;
+        L[2][2] = std::sqrt(c);
+        L[0][1] = L[0][2] = L[1][2] = 0;
+        return true;
+    }
+
+    // Solves L L^T x = r.
+    static void solveCholesky(const double L[3][3], const double r[3], double x[3]) {
+        double y[3];
+        y[0] = r[0] / L[0][0];
+        y[1] = (r[1] - L[1][0] * y[0]) / L[1][1];
+        y[2] = (r[2] - L[2][0] * y[0] - L[2][1] * y[1]) / L[2][2];
+        x[2] = y[2] / L[2][2];
+        x[1] = (y[1] - L[2][1] * x[2]) / L[1][1];
+        x[0] = (y[0] - L[1][0] * x[1] - L[2][0] * x[2]) / L[0][0];
+    }
+
     void set(double w, double x, double y, double z) {
         const double length = std::sqrt(w * w + x * x + y * y + z * z);
         w_ = w / length;
@@ -156,6 +371,19 @@ private:
     double restSeconds_ = 0;
     double restAccelX_ = 0, restAccelY_ = 0, restAccelZ_ = 0;
     double averageX_ = 0, averageY_ = 0, averageZ_ = 0;
+
+    // Magnetometer fit: sums of the normal equations, and the latest solution.
+    double magWeight_ = 0;
+    double magSumR_[3][3] = {};
+    double magSumM_[3] = {};
+    double magSumRM_[3] = {};
+    double magField_[3] = {};    // B, world frame, raw counts
+    double magOffset_[3] = {};   // b, body frame, raw counts
+    double magRejectedSeconds_ = 0;    // consecutive time with every sample refused
+    double magReferenceHeading_ = 0;   // of B, radians, fixed at first calibration
+    bool magReferenceSet_ = false;
+    bool magCalibrated_ = false;
+    bool magLocked_ = false;
 };
 
 #endif // ORIENTATION_TRACKER_H

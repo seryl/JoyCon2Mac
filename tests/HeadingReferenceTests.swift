@@ -22,9 +22,9 @@ private struct Player {
     let reference = HeadingReference()
     var time = 100.0
 
-    mutating func play(_ seconds: Double, _ path: (Double) -> simd_quatd?) {
+    mutating func play(_ seconds: Double, stabilized: Bool = false, _ path: (Double) -> simd_quatd?) {
         for i in 0..<Int(seconds * 30) {
-            reference.update(path(Double(i) / 30), at: time)
+            reference.update(path(Double(i) / 30), at: time, stabilized: stabilized)
             time += 1.0 / 30
         }
     }
@@ -73,6 +73,17 @@ enum HeadingReferenceTests {
         p.reference.reset()
         p.play(0.1) { _ in pose(yaw: -40) }
         check(abs(p.shownYaw(pose(yaw: -40))) < 0.001, "double-click sets straight ahead")
+
+        p = Player()
+        p.play(0.1, stabilized: true) { _ in pose(yaw: 70) }
+        check(abs(p.shownYaw(pose(yaw: 80)) - 10) < 0.001, "first stabilised report sets straight ahead")
+        p.play(8, stabilized: true) { _ in pose(yaw: 80) }
+        check(abs(p.shownYaw(pose(yaw: 80)) - 10) < 0.001, "a magnetometer-held heading is not recentered")
+        p.play(8) { _ in pose(yaw: 80) }
+        check(abs(p.shownYaw(pose(yaw: 80))) < 0.2, "recentering resumes once the hold is gone")
+        p.reference.reset()
+        p.play(0.1, stabilized: true) { _ in pose(yaw: 80) }
+        check(abs(p.shownYaw(pose(yaw: 80))) < 0.001, "reset still works while held")
 
         print(failures == 0 ? "HeadingReference tests passed" : "\(failures) failed")
         exit(failures == 0 ? 0 : 1)

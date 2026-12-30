@@ -31,6 +31,8 @@ struct ControllerState {
     // whichever controller pushed the most recent BLE notification.
     MotionData motionLeft  = {0, 0, 0, 0, 0, 0};
     MotionData motionRight = {0, 0, 0, 0, 0, 0};
+    MagnetometerData magnetometerLeft;
+    MagnetometerData magnetometerRight;
     // Mouse telemetry per side. Both Joy-Con 2 halves carry the optical
     // sensor at the same packet offsets (0x10..0x13 for XY delta, 0x17 for
     // surface distance). Keeping a separate record per side lets the UI
@@ -1082,6 +1084,7 @@ static void printJSONState(const std::vector<uint8_t>& buffer, JoyConSide side, 
     const MotionData &sideMotion = side == JoyConSide::Right ? g_state.motionRight : g_state.motionLeft;
     const MouseData &sideMouse = side == JoyConSide::Right ? g_state.mouseRight : g_state.mouseLeft;
     const BatteryData &sideBattery = side == JoyConSide::Right ? g_state.batteryRight : g_state.batteryLeft;
+    const MagnetometerData &sideMagnetometer = side == JoyConSide::Right ? g_state.magnetometerRight : g_state.magnetometerLeft;
     int mouseMode = g_mouseEmitter ? (int)g_mouseEmitter.currentMode : 0;
     int mouseSource = g_mouseEmitter ? (int)g_mouseEmitter.source : 0;
     const char *mouseActive = g_mouseEmitter && g_mouseEmitter.lastActiveSide == JoyConSide::Left ? "left" : "right";
@@ -1142,6 +1145,14 @@ static void printJSONState(const std::vector<uint8_t>& buffer, JoyConSide side, 
         << "\"orientationX\":" << (orientation.valid() ? orientation.x() : 0.0) << ","
         << "\"orientationY\":" << (orientation.valid() ? orientation.y() : 0.0) << ","
         << "\"orientationZ\":" << (orientation.valid() ? orientation.z() : 0.0) << ","
+        // Raw magnetometer counts, and whether it is currently correcting the
+        // heading. Zeros when the report carries no magnetometer.
+        << "\"magX\":" << sideMagnetometer.x << ","
+        << "\"magY\":" << sideMagnetometer.y << ","
+        << "\"magZ\":" << sideMagnetometer.z << ","
+        << "\"magValid\":" << (sideMagnetometer.valid ? "true" : "false") << ","
+        << "\"magCalibrated\":" << (orientation.magnetometerCalibrated() ? "true" : "false") << ","
+        << "\"headingStabilized\":" << (orientation.headingStabilized() ? "true" : "false") << ","
         << "\"mouseX\":" << sideMouse.deltaX << ","
         << "\"mouseY\":" << sideMouse.deltaY << ","
         << "\"mouseDistance\":" << sideMouse.distance << ","
@@ -1239,6 +1250,12 @@ void onJoyConData(const std::vector<uint8_t>& buffer, JoyConSide side) {
     }
     MotionData sideMotion = side == JoyConSide::Left ? g_state.motionLeft : g_state.motionRight;
     StickData gyroStick = side == JoyConSide::Left ? g_state.leftStick : g_state.rightStick;
+    const MagnetometerData sideMagnetometer = DecodeMagnetometer(buffer);
+    if (side == JoyConSide::Left) {
+        g_state.magnetometerLeft = sideMagnetometer;
+    } else {
+        g_state.magnetometerRight = sideMagnetometer;
+    }
     if (g_mouseEmitter) {
         [g_mouseEmitter processGyroMotion:sideMotion
                                     side:side
@@ -1247,7 +1264,8 @@ void onJoyConData(const std::vector<uint8_t>& buffer, JoyConSide side) {
                             deviceMillis:(buffer.size() >= 4
                                 ? (uint32_t)buffer[0] | ((uint32_t)buffer[1] << 8)
                                   | ((uint32_t)buffer[2] << 16) | ((uint32_t)buffer[3] << 24)
-                                : 0)];
+                                : 0)
+                            magnetometer:sideMagnetometer];
     }
     g_state.battery = DecodeBattery(buffer);
     if (side == JoyConSide::Left) {

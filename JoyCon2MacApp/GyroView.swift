@@ -159,12 +159,38 @@ struct GyroView: View {
             .labelsHidden()
             .frame(width: 220)
         } content: {
-            JoyConOrientationView(left: leftOrientation, right: rightOrientation, source: gyroSource)
+            JoyConOrientationView(left: leftOrientation, right: rightOrientation, source: gyroSource,
+                                  leftStabilized: leftController?.headingStabilized ?? false,
+                                  rightStabilized: rightController?.headingStabilized ?? false)
 
-            Text("Source: \(gyroSource.rawValue) · pitch and roll come from gravity, yaw from the gyro. Yaw recenters when held still near straight ahead.")
+            Text(headingCaption)
                 .font(.caption)
                 .foregroundStyle(.secondary)
+            Text(magnetometerCaption)
+                .font(.caption.monospacedDigit())
+                .foregroundStyle(.secondary)
         }
+    }
+
+    private var headingCaption: String {
+        let held = (leftController?.headingStabilized ?? false) || (rightController?.headingStabilized ?? false)
+        if held {
+            return "Source: \(gyroSource.rawValue) · pitch and roll come from gravity, yaw from the gyro and is held by the magnetometer."
+        }
+        return "Source: \(gyroSource.rawValue) · pitch and roll come from gravity, yaw from the gyro. Yaw recenters when held still near straight ahead; turn and tilt the Joy-Con a little to calibrate the magnetometer."
+    }
+
+    /// The raw field per side, so a wrong report offset or a sensor that is off
+    /// shows up here rather than as a heading that quietly never locks.
+    private var magnetometerCaption: String {
+        func describe(_ c: ControllerState?, _ label: String) -> String {
+            guard let c, c.isConnected else { return "" }
+            guard let m = c.magnetometer else { return "\(label): no magnetometer data" }
+            let state = c.headingStabilized ? "holding yaw" : (c.magnetometerCalibrated ? "calibrated, waiting" : "calibrating")
+            return String(format: "%@: %.0f %.0f %.0f (%@)", label, m.x, m.y, m.z, state)
+        }
+        let parts = [describe(leftController, "Left"), describe(rightController, "Right")].filter { !$0.isEmpty }
+        return parts.isEmpty ? "" : "Magnetometer " + parts.joined(separator: " · ")
     }
 
     // Gyro axis labels in the grip-frame display convention:
@@ -304,6 +330,9 @@ struct JoyConOrientationView: View {
     let left: simd_quatd?
     let right: simd_quatd?
     let source: GyroSource
+    /// Whether the daemon's magnetometer holds each heading (HeadingReference).
+    var leftStabilized = false
+    var rightStabilized = false
 
     @Environment(\.isActivePane) private var isActivePane
     @State private var leftReference = HeadingReference()
@@ -379,8 +408,8 @@ struct JoyConOrientationView: View {
         // Uses the value passed in: this form of onChange runs with the view as
         // it was before the change, where `left` and `right` are still nil when
         // a Joy-Con first sends data.
-        .onChange(of: left) { leftReference.update($0, at: ProcessInfo.processInfo.systemUptime) }
-        .onChange(of: right) { rightReference.update($0, at: ProcessInfo.processInfo.systemUptime) }
+        .onChange(of: left) { leftReference.update($0, at: ProcessInfo.processInfo.systemUptime, stabilized: leftStabilized) }
+        .onChange(of: right) { rightReference.update($0, at: ProcessInfo.processInfo.systemUptime, stabilized: rightStabilized) }
     }
 
     private func angleReadout(label: String, value: Double, color: Color) -> some View {

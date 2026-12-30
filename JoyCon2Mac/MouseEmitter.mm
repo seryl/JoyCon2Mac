@@ -727,7 +727,8 @@ static bool GyroSampleUsable(const GyroPointerSample &sample, double now) {
                      side:(JoyConSide)side
               buttonState:(uint32_t)buttonState
              stickReading:(StickData)stickReading
-             deviceMillis:(uint32_t)deviceMillis {
+             deviceMillis:(uint32_t)deviceMillis
+             magnetometer:(MagnetometerData)magnetometer {
     const double now = MonotonicSeconds();
     @synchronized (self) {
         GyroPointerSample &sample = side == JoyConSide::Left ? _gyroLeft : _gyroRight;
@@ -749,6 +750,12 @@ static bool GyroSampleUsable(const GyroPointerSample &sample, double now) {
                                   sample.motion.gyroZ - sample.biasZ,
                                   sample.motion.accelX, sample.motion.accelY, sample.motion.accelZ,
                                   sample.timestamp - previousTimestamp);
+        if (magnetometer.valid) {
+            // Same report, same frame as the gyro (CanonicalGyroMotion is the
+            // identity for both halves).
+            sample.orientation.updateMagnetometer(magnetometer.x, magnetometer.y, magnetometer.z,
+                                                  sample.timestamp - previousTimestamp);
+        }
         UpdatePointerRates(sample, side);
 
         if (sample.rearmPending && !sample.onSurface) {
