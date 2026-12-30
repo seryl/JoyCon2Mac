@@ -88,7 +88,7 @@ The version shown in Settings › About comes from the latest `vX.Y.Z` git tag (
 - Tracks accelerometer and gyroscope data per Joy-Con.
 - Shows individual and fused IMU telemetry in the app.
 - Displays a 3D orientation preview, pitch/roll/yaw values, and raw gyro/accelerometer values.
-- Uses gravity for pitch/roll. Yaw is gyro-only: it holds while a Joy-Con is at rest and recenters when held still near straight ahead. Use Recenter, or double-click the 3D view, to do it by hand.
+- Uses gravity for pitch/roll and the gyro for yaw. Yaw holds while a Joy-Con is at rest, and once the Joy-Con has been turned and tilted a little the magnetometer takes over holding it, so it no longer drifts while moving. The Gyro page shows the raw field and whether it is calibrating or holding yaw. Use Recenter, or double-click the 3D view, to set straight ahead by hand; until the magnetometer holds yaw, the view also recenters itself when held still near straight ahead.
 
 ### NFC
 
@@ -119,8 +119,8 @@ The version shown in Settings › About comes from the latest `vX.Y.Z` git tag (
 - The DriverKit extension is currently local/unverified and needs SIP plus AMFI disabled.
 - NFC reading and writing of NTAG tags and Amiibo has only been tested with a simulated tag. Bank, transit and MIFARE Classic cards are identified but cannot be read. See [docs/nfc-protocol.md](docs/nfc-protocol.md).
 - True macOS trackpad multitouch gestures are not implemented. Mouse mode is a HID mouse with wheel scrolling, not a virtual trackpad.
-- Joy-Con yaw is integrated from the gyro, so it can drift while moving. Joy-Con 2 has a magnetometer (input report offset `0x19`), but this project does not use it yet.
-- Automatic wake/reconnect depends on the Joy-Con's stored pairing state and macOS BLE behavior. If a Joy-Con stops reconnecting from normal button presses, hold `SYNC` to re-enter pairing mode.
+- The magnetometer only holds yaw after it has been calibrated, which needs the Joy-Con turned about more than one axis (a few seconds of ordinary aiming). Flat on a table, turning only about the vertical, it stays gyro-only. A magnet or a steel desk that changes the field strength is ignored for ten seconds, after which the field is learned again.
+- The daemon keeps a standing Bluetooth connection request open for every Joy-Con it has streamed from, so a sleeping Joy-Con that remembers this Mac connects on the first button press without a scan having to catch it. If a Joy-Con still will not come back, it has forgotten the Mac: hold `SYNC` to re-enter pairing mode.
 
 ## Recommended Modes
 

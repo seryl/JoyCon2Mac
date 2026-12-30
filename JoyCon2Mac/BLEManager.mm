@@ -1,5 +1,7 @@
 #import "BLEManager.h"
 #import "PairingManager.h"
+#import <IOKit/pwr_mgt/IOPMLib.h>
+#import <IOKit/IOMessage.h>
 #include <iostream>
 #include <cmath>
 #include <algorithm>
@@ -111,6 +113,19 @@ static const CFTimeInterval kStartupStallSeconds = 25.0;
 static const CFTimeInterval kConnectAttemptTimeoutSeconds = 12.0;
 static const NSUInteger kMaxQueuedCommands = 64;
 
+// Joy-Cons this Mac has streamed from, by CoreBluetooth identifier, so that a
+// standing connection request can be kept open for each of them. A sleeping
+// Joy-Con that remembers this Mac advertises to it directly when a button is
+// pressed, for about a second; a scan does not see directed advertising and
+// a scan restarted two seconds after a disconnect misses the window anyway.
+// A pending connectPeripheral: never times out and is completed by the
+// radio the moment the controller is heard, directed or not.
+static NSString *const kKnownJoyConsKey = @"KnownJoyCons";
+static const NSUInteger kMaxKnownJoyCons = 4;
+// After a standby connection attempt fails (the radio reset underneath it),
+// how long before it is armed again.
+static const NSTimeInterval kStandbyRearmSeconds = 5.0;
+
 static CFTimeInterval BLEReconnectBackoffSeconds(NSInteger failedAttempts) {
     if (failedAttempts <= 0) return 0;
     return MIN(30.0, 2.0 * pow(2.0, (double)MIN(failedAttempts - 1, (NSInteger)4)));
@@ -132,6 +147,14 @@ static CFTimeInterval BLEReconnectBackoffSeconds(NSInteger failedAttempts) {
     NSMutableSet<NSString *> *_reconnectSuppressedPeripheralIDs;
     NSTimer *_watchdogTimer;
     BOOL _autoReconnectEnabled;
+    // Known Joy-Cons with a pending connection request outstanding. Not in
+    // _connectingPeripheralIDs: they are not timed out by the watchdog and
+    // do not hold up connections to controllers that are advertising now.
+    NSMutableDictionary<NSString *, CBPeripheral *> *_standbyPeripheralsByID;
+    NSMutableSet<NSString *> *_standbySeenAdvertisingIDs;
+    io_connect_t _powerRootPort;
+    IONotificationPortRef _powerNotifyPort;
+    io_object_t _powerNotifier;
     NSMutableDictionary<NSString *, CBPeripheral *> *_pendingPeripheralsByID;
     NSMutableDictionary<NSString *, NSString *> *_pendingNamesByID;
     NSMutableDictionary<NSString *, NSNumber *> *_pendingRSSIByID;
@@ -165,6 +188,17 @@ static CFTimeInterval BLEReconnectBackoffSeconds(NSInteger failedAttempts) {
         _pendingSideWasInferredByID = [NSMutableDictionary dictionary];
         _connectingPeripheralIDs = [NSMutableSet set];
         _pendingInitializationPeripheralIDs = [NSMutableArray array];
+        _standbyPeripheralsByID = [NSMutableDictionary dictionary];
+        _standbySeenAdvertisingIDs = [NSMutableSet set];
+        // A known controller keeps the side it had, including across a
+        // daemon restart, so a standby connection comes up as the right one.
+        [[self knownJoyCons] enumerateKeysAndObjectsUsingBlock:^(NSString *peripheralID, NSDictionary *record, BOOL *stop) {
+            NSNumber *side = record[@"side"];
+            if ([side isKindOfClass:[NSNumber class]]) {
+                self->_sideByPeripheralID[peripheralID] = side;
+            }
+        }];
+        [self registerForSystemPower];
         self.centralManager = [[CBCentralManager alloc] initWithDelegate:self queue:nil];
 
         __weak BLEManager *weakSelf = self;
@@ -178,15 +212,194 @@ static CFTimeInterval BLEReconnectBackoffSeconds(NSInteger failedAttempts) {
     return self;
 }
 
+- (void)dealloc {
+    [_watchdogTimer invalidate];
+    if (_powerNotifier) {
+        IODeregisterForSystemPower(&_powerNotifier);
+        _powerNotifier = 0;
+    }
+    if (_powerRootPort) {
+        IOServiceClose(_powerRootPort);
+        _powerRootPort = 0;
+    }
+    if (_powerNotifyPort) {
+        IONotificationPortDestroy(_powerNotifyPort);
+        _powerNotifyPort = NULL;
+    }
+}
+
+#pragma mark - Known Joy-Cons and standby reconnection
+
+- (NSDictionary<NSString *, NSDictionary *> *)knownJoyCons {
+    NSDictionary *stored = [[NSUserDefaults standardUserDefaults] dictionaryForKey:kKnownJoyConsKey];
+    NSMutableDictionary<NSString *, NSDictionary *> *known = [NSMutableDictionary dictionary];
+    [stored enumerateKeysAndObjectsUsingBlock:^(id key, id value, BOOL *stop) {
+        if ([key isKindOfClass:[NSString class]] && [value isKindOfClass:[NSDictionary class]]
+            && [[NSUUID alloc] initWithUUIDString:key] != nil) {
+            known[key] = value;
+        }
+    }];
+    return known;
+}
+
+// Records a controller that connected, keeping the most recent
+// kMaxKnownJoyCons so the list cannot grow with every controller ever seen.
+- (void)rememberPeripheral:(CBPeripheral *)peripheral side:(JoyConSide)side {
+    NSString *peripheralID = [self keyForPeripheral:peripheral];
+    if (!peripheralID) return;
+    NSMutableDictionary<NSString *, NSDictionary *> *known = [[self knownJoyCons] mutableCopy];
+    known[peripheralID] = @{
+        @"side": @((NSInteger)side),
+        @"name": peripheral.name ?: @"Joy-Con",
+        @"lastSeen": @([NSDate date].timeIntervalSince1970),
+    };
+    if (known.count > kMaxKnownJoyCons) {
+        NSArray<NSString *> *oldestFirst = [known.allKeys sortedArrayUsingComparator:^NSComparisonResult(NSString *a, NSString *b) {
+            NSNumber *ta = known[a][@"lastSeen"] ?: @0;
+            NSNumber *tb = known[b][@"lastSeen"] ?: @0;
+            return [ta compare:tb];
+        }];
+        for (NSUInteger i = 0; i + kMaxKnownJoyCons < oldestFirst.count; i++) {
+            [known removeObjectForKey:oldestFirst[i]];
+        }
+    }
+    [[NSUserDefaults standardUserDefaults] setObject:known forKey:kKnownJoyConsKey];
+}
+
+- (BOOL)isStandbyPeripheralID:(NSString *)peripheralID {
+    return peripheralID != nil && _standbyPeripheralsByID[peripheralID] != nil;
+}
+
+// Opens a standing connection request for every known Joy-Con that is not
+// connected, connecting, queued or suppressed. Safe to call often.
+- (void)armStandbyReconnects {
+    if (_isShuttingDown || !_autoReconnectEnabled || self.centralManager.state != CBManagerStatePoweredOn) {
+        return;
+    }
+    // With both sides streaming there is nothing to wait for. This also
+    // keeps a third known controller from being connected, turned away as
+    // surplus, and armed again in a loop.
+    if ([self hasBothSides]) {
+        return;
+    }
+    NSMutableArray<NSUUID *> *wanted = [NSMutableArray array];
+    for (NSString *peripheralID in [self knownJoyCons]) {
+        if (_contextsByPeripheralID[peripheralID] ||
+            [_connectingPeripheralIDs containsObject:peripheralID] ||
+            _pendingPeripheralsByID[peripheralID] ||
+            _standbyPeripheralsByID[peripheralID] ||
+            [_reconnectSuppressedPeripheralIDs containsObject:peripheralID]) {
+            continue;
+        }
+        NSUUID *identifier = [[NSUUID alloc] initWithUUIDString:peripheralID];
+        if (identifier) [wanted addObject:identifier];
+    }
+    if (wanted.count == 0) return;
+
+    // CoreBluetooth forgets a peripheral it has not seen since the radio last
+    // reset. Those are only reachable by scanning until they advertise.
+    NSArray<CBPeripheral *> *peripherals = [self.centralManager retrievePeripheralsWithIdentifiers:wanted];
+    NSMutableSet<NSString *> *retrieved = [NSMutableSet set];
+    for (CBPeripheral *peripheral in peripherals) {
+        NSString *peripheralID = [self keyForPeripheral:peripheral];
+        [retrieved addObject:peripheralID];
+        if (peripheral.state == CBPeripheralStateConnected || peripheral.state == CBPeripheralStateConnecting) {
+            // Connected to this process already (we would have a context) or
+            // another one on this Mac; either way nothing to arm.
+            continue;
+        }
+        NSNumber *sideValue = _sideByPeripheralID[peripheralID];
+        JoyConSide side = sideValue ? (JoyConSide)sideValue.integerValue : JoyConSide::Left;
+        _standbyPeripheralsByID[peripheralID] = peripheral;
+        [_standbySeenAdvertisingIDs removeObject:peripheralID];
+        [self emitTelemetry:"standby.armed"
+                     detail:[NSString stringWithFormat:@"pending connection kept open for %@", peripheral.name ?: peripheralID]
+                       side:side
+                       name:peripheral.name];
+        [self.centralManager connectPeripheral:peripheral options:nil];
+    }
+    for (NSUUID *identifier in wanted) {
+        if (![retrieved containsObject:identifier.UUIDString]) {
+            [self emitTelemetry:"standby.unknown"
+                         detail:[NSString stringWithFormat:@"CoreBluetooth no longer knows %@; waiting for it to advertise", identifier.UUIDString]
+                           side:JoyConSide::Left
+                           name:nil];
+        }
+    }
+}
+
+- (void)cancelStandbyReconnectForPeripheralID:(NSString *)peripheralID {
+    CBPeripheral *peripheral = _standbyPeripheralsByID[peripheralID];
+    if (!peripheral) return;
+    [_standbyPeripheralsByID removeObjectForKey:peripheralID];
+    [_standbySeenAdvertisingIDs removeObject:peripheralID];
+    if (peripheral.state != CBPeripheralStateDisconnected) {
+        [_selfCancelledPeripheralIDs addObject:peripheralID];
+        [self.centralManager cancelPeripheralConnection:peripheral];
+    }
+}
+
+- (void)cancelStandbyReconnects {
+    for (NSString *peripheralID in _standbyPeripheralsByID.allKeys) {
+        [self cancelStandbyReconnectForPeripheralID:peripheralID];
+    }
+    [_standbyPeripheralsByID removeAllObjects];
+    [_standbySeenAdvertisingIDs removeAllObjects];
+}
+
+#pragma mark - System sleep and wake
+
+static void BLESystemPowerCallback(void *refcon, io_service_t service, natural_t messageType, void *messageArgument) {
+    BLEManager *manager = (__bridge BLEManager *)refcon;
+    [manager handleSystemPowerMessage:messageType argument:messageArgument];
+}
+
+- (void)registerForSystemPower {
+    _powerRootPort = IORegisterForSystemPower((__bridge void *)self, &_powerNotifyPort, BLESystemPowerCallback, &_powerNotifier);
+    if (!_powerRootPort) {
+        std::cout << "[BLE] Could not register for system power notifications" << std::endl;
+        return;
+    }
+    CFRunLoopAddSource(CFRunLoopGetMain(), IONotificationPortGetRunLoopSource(_powerNotifyPort), kCFRunLoopDefaultMode);
+}
+
+- (void)handleSystemPowerMessage:(natural_t)messageType argument:(void *)argument {
+    switch (messageType) {
+        case kIOMessageCanSystemSleep:
+        case kIOMessageSystemWillSleep:
+            // Never hold up sleep. The radio drops the links; the controllers
+            // come back through standby once the Mac is awake.
+            IOAllowPowerChange(_powerRootPort, (intptr_t)argument);
+            break;
+        case kIOMessageSystemHasPoweredOn:
+            std::cout << "[BLE] System woke; re-arming reconnection" << std::endl;
+            [self emitTelemetry:"power.wake" detail:@"system woke from sleep" side:JoyConSide::Left name:nil];
+            if (!_isShuttingDown) {
+                [self armStandbyReconnects];
+                if (![self hasBothSides]) {
+                    [self startScanning];
+                }
+            }
+            break;
+        default:
+            break;
+    }
+}
+
 #pragma mark - Liveness watchdog and recovery
 
 - (void)setAutoReconnectEnabled:(BOOL)enabled {
     _autoReconnectEnabled = enabled;
     if (enabled) {
         [_reconnectSuppressedPeripheralIDs removeAllObjects];
-        if (!_isShuttingDown && ![self hasBothSides]) {
-            [self startScanning];
+        if (!_isShuttingDown) {
+            [self armStandbyReconnects];
+            if (![self hasBothSides]) {
+                [self startScanning];
+            }
         }
+    } else {
+        [self cancelStandbyReconnects];
     }
     [self emitTelemetry:"reconnect.policy"
                  detail:enabled ? @"autoReconnect=true" : @"autoReconnect=false"
@@ -333,6 +546,12 @@ static CFTimeInterval BLEReconnectBackoffSeconds(NSInteger failedAttempts) {
         _startupOwnerPeripheralID = nil;
         [self startNextQueuedInitializationIfPossible];
     }
+
+    // Straight back to a standing request, so the next button press on this
+    // controller connects it whether or not a scan happens to be running.
+    if (!_isShuttingDown) {
+        [self armStandbyReconnects];
+    }
 }
 
 // Bluetooth was switched off, reset, or lost authorisation. CoreBluetooth
@@ -356,6 +575,9 @@ static CFTimeInterval BLEReconnectBackoffSeconds(NSInteger failedAttempts) {
     [_lastConnectionAttemptByPeripheralID removeAllObjects];
     [_stallRecoveriesByPeripheralID removeAllObjects];
     [self.discoveredPeripherals removeAllObjects];
+    // The CBPeripheral objects are invalid now; poweredOn arms new ones.
+    [_standbyPeripheralsByID removeAllObjects];
+    [_standbySeenAdvertisingIDs removeAllObjects];
     _startupOwnerPeripheralID = nil;
 }
 
@@ -473,6 +695,7 @@ static CFTimeInterval BLEReconnectBackoffSeconds(NSInteger failedAttempts) {
     [self emitTelemetry:"daemon.disconnect" detail:@"disconnect requested" side:JoyConSide::Left name:nil];
     [self setFindModeLeft:NO right:NO];
     [self stopScanning];
+    [self cancelStandbyReconnects];
     for (JoyConPeripheralContext *context in _contextsByPeripheralID.allValues) {
         [context.responseTimer invalidate];
         context.responseTimer = nil;
@@ -1453,6 +1676,7 @@ waitsForProtocolResponse:NO
         case CBManagerStatePoweredOn:
             std::cout << "[BLE] Bluetooth powered on" << std::endl;
             [self emitTelemetry:"central.poweredOn" detail:@"CoreBluetooth ready" side:JoyConSide::Left name:nil];
+            [self armStandbyReconnects];
             [self startScanning];
             break;
         case CBManagerStatePoweredOff:
@@ -1496,6 +1720,19 @@ waitsForProtocolResponse:NO
     if (_contextsByPeripheralID[peripheralID] ||
         [_connectingPeripheralIDs containsObject:peripheralID] ||
         _pendingPeripheralsByID[peripheralID]) {
+        return;
+    }
+
+    if ([self isStandbyPeripheralID:peripheralID]) {
+        // Its standing request connects it; a second request would race it.
+        if (![_standbySeenAdvertisingIDs containsObject:peripheralID]) {
+            [_standbySeenAdvertisingIDs addObject:peripheralID];
+            NSNumber *sideValue = _sideByPeripheralID[peripheralID];
+            [self emitTelemetry:"standby.advertising"
+                         detail:[NSString stringWithFormat:@"rssi=%@; pending connection should complete", RSSI]
+                           side:sideValue ? (JoyConSide)sideValue.integerValue : JoyConSide::Left
+                           name:peripheral.name];
+        }
         return;
     }
 
@@ -1593,6 +1830,35 @@ waitsForProtocolResponse:NO
     NSString *peripheralID = [self keyForPeripheral:peripheral];
     JoyConSide side = (JoyConSide)(_sideByPeripheralID[peripheralID] ?: @((NSInteger)JoyConSide::Left)).integerValue;
 
+    const BOOL fromStandby = [self isStandbyPeripheralID:peripheralID];
+    if (fromStandby) {
+        [_standbyPeripheralsByID removeObjectForKey:peripheralID];
+        [_standbySeenAdvertisingIDs removeObject:peripheralID];
+        NSNumber *explicitSide = [self explicitSideForPeripheralName:peripheral.name];
+        if (explicitSide) side = (JoyConSide)explicitSide.integerValue;
+        [self emitTelemetry:"standby.connected" detail:@"standing connection request completed" side:side name:peripheral.name];
+    }
+    // A standby controller can arrive after a different one took its side
+    // while it was away. Give it the free side; with none free, let it go.
+    if ([self hasContextForSide:side]) {
+        const JoyConSide other = side == JoyConSide::Left ? JoyConSide::Right : JoyConSide::Left;
+        if (![self hasContextForSide:other] && ![self hasPendingConnectionForSide:other]) {
+            side = other;
+            _sideByPeripheralID[peripheralID] = @((NSInteger)side);
+        } else {
+            [self emitTelemetry:"connect.surplus"
+                         detail:@"both sides are already connected; disconnecting"
+                           side:side
+                           name:peripheral.name];
+            [_connectingPeripheralIDs removeObject:peripheralID];
+            [_connectingPeripheralsByID removeObjectForKey:peripheralID];
+            [_selfCancelledPeripheralIDs addObject:peripheralID];
+            [self.centralManager cancelPeripheralConnection:peripheral];
+            return;
+        }
+    }
+    [self rememberPeripheral:peripheral side:side];
+
     JoyConPeripheralContext *context = [[JoyConPeripheralContext alloc] init];
     context.peripheral = peripheral;
     context.side = side;
@@ -1616,6 +1882,8 @@ waitsForProtocolResponse:NO
 
     if ([self hasBothSides]) {
         [self stopScanning];
+        // Any other known controller can wait until a side is free again.
+        [self cancelStandbyReconnects];
     } else {
         [self connectNextPendingPeripheralIfPossible];
     }
@@ -1625,6 +1893,23 @@ waitsForProtocolResponse:NO
 didFailToConnectPeripheral:(CBPeripheral *)peripheral
                  error:(NSError *)error {
     NSString *peripheralID = [self keyForPeripheral:peripheral];
+    if ([self isStandbyPeripheralID:peripheralID]) {
+        // A standing request only fails when the radio drops it. Arm again
+        // shortly; this is not a connection the user is waiting on.
+        [_standbyPeripheralsByID removeObjectForKey:peripheralID];
+        [_standbySeenAdvertisingIDs removeObject:peripheralID];
+        NSNumber *sideValue = _sideByPeripheralID[peripheralID];
+        [self emitTelemetry:"standby.failed"
+                     detail:error.localizedDescription ?: @"standing connection request failed"
+                       side:sideValue ? (JoyConSide)sideValue.integerValue : JoyConSide::Left
+                       name:peripheral.name];
+        __weak BLEManager *weakSelf = self;
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(kStandbyRearmSeconds * NSEC_PER_SEC)),
+                       dispatch_get_main_queue(), ^{
+            [weakSelf armStandbyReconnects];
+        });
+        return;
+    }
     [_connectingPeripheralIDs removeObject:peripheralID];
     [_connectingPeripheralsByID removeObjectForKey:peripheralID];
     std::cout << "[BLE] Failed to connect: " << [[error localizedDescription] UTF8String] << std::endl;
