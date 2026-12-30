@@ -6,6 +6,8 @@
 #include "JoyConDecoder.h"
 #include "DualSenseMotion.h"
 #include "TelemetryStream.h"
+#include "LatencyStats.h"
+#include "DaemonSocket.h"
 #include <iostream>
 #include <fstream>
 #include <sstream>
@@ -84,6 +86,13 @@ static BLEManager *g_bleManager = nil;
 static NSString *g_controlFilePath = nil;
 static unsigned long long g_controlFileOffset = 0;
 static dispatch_source_t g_controlFileTimer = nullptr;
+// Socket IPC (--socket <path>). Every line emitJSONLine produces also goes to
+// each connected client, and each line a client sends is a control command,
+// parsed exactly like a control-file line. May be combined with the file
+// flags above; the replay and dev scripts still use those.
+static NSString *g_socketPath = nil;
+static DaemonSocket *g_daemonSocket = nullptr;
+static bool g_telemetryRefusalLogged = false;
 // Timers, all on the main queue. Each one owns a single duty; the old shared
 // 60 Hz tick is gone, so an idle daemon wakes a few times a second at most.
 //   g_rumbleBackstopTimer  1 Hz    lossless backstop behind the driver's rumble push
@@ -147,41 +156,8 @@ static const uint64_t kShortPacketReportEvery = 600;
 //                 least-delayed packet seen defines zero; every other packet
 //                 measures how much later than that it reached us, so the
 //                 distribution is the radio + host delivery jitter.
-struct LatencyWindow {
-    static const size_t kCapacity = 256;
-    double samplesMs[kCapacity];
-    size_t count = 0;   // <= kCapacity
-    size_t next = 0;    // ring cursor
-
-    void add(double ms) {
-        samplesMs[next] = ms;
-        next = (next + 1) % kCapacity;
-        if (count < kCapacity) count++;
-    }
-    // False until there is at least one sample. Sorts a stack copy, so the
-    // ring itself never moves and nothing is allocated.
-    bool percentiles(double &p50, double &p99, double &maximum) const {
-        if (count == 0) return false;
-        double scratch[kCapacity];
-        std::copy(samplesMs, samplesMs + count, scratch);
-        const size_t i50 = (count - 1) / 2;
-        const size_t i99 = std::min(count - 1, (count * 99) / 100);
-        std::nth_element(scratch, scratch + i50, scratch + count);
-        p50 = scratch[i50];
-        std::nth_element(scratch + i50, scratch + i99, scratch + count);
-        p99 = scratch[i99];
-        maximum = *std::max_element(scratch + i99, scratch + count);
-        return true;
-    }
-};
-
-struct DeliveryClock {
-    bool valid = false;
-    uint32_t lastDeviceMillis = 0;
-    double deviceSeconds = 0;   // unwrapped device time
-    double offset = 0;          // host seconds - device seconds, min-filtered
-};
-
+// LatencyWindow, DeliveryClock and deliveryAgeMs live in LatencyStats.h,
+// where latency_stats_tests pins their behaviour.
 struct SideLatency {
     LatencyWindow processing;
     LatencyWindow deliveryAge;
@@ -192,25 +168,6 @@ static SideLatency g_latencyRight;
 
 static SideLatency &latencyForSide(JoyConSide side) {
     return side == JoyConSide::Right ? g_latencyRight : g_latencyLeft;
-}
-
-// Returns false on the first packet after a (re)connect, when there is no
-// offset to measure against yet. The offset snaps down whenever a packet
-// arrives sooner than predicted and creeps up 20 us per packet so crystal
-// drift cannot pin it to a stale minimum (same constants as DeviceClock).
-static bool deliveryAgeMs(DeliveryClock &clock, uint32_t deviceMillis, double hostNow, double &ageMs) {
-    const int32_t deltaMillis = static_cast<int32_t>(deviceMillis - clock.lastDeviceMillis);
-    clock.lastDeviceMillis = deviceMillis;
-    if (!clock.valid || deltaMillis < 0 || deltaMillis > 5000) {
-        clock.valid = true;
-        clock.deviceSeconds = 0;
-        clock.offset = hostNow;
-        return false;
-    }
-    clock.deviceSeconds += deltaMillis / 1000.0;
-    clock.offset = std::min(clock.offset + 0.00002, hostNow - clock.deviceSeconds);
-    ageMs = (hostNow - (clock.deviceSeconds + clock.offset)) * 1000.0;
-    return true;
 }
 
 static uint32_t packetDeviceMillis(const std::vector<uint8_t>& buffer) {
@@ -490,11 +447,14 @@ static void startReplay(NSString *path, double speed) {
 }
 
 static void emitJSONLine(const std::string& line, bool droppable = false) {
-    if (!g_jsonFileRequested) {
+    if (g_jsonFileRequested) {
+        g_jsonStream.emit(line, droppable);
+    } else if (!g_socketPath) {
         std::cout << line << std::endl;
-        return;
     }
-    g_jsonStream.emit(line, droppable);
+    if (g_daemonSocket) {
+        g_daemonSocket->broadcast(line, droppable);
+    }
 }
 
 static std::string jsonEscape(const char *value) {
@@ -618,17 +578,19 @@ void onJoyConNFCEvent(const NFCReader::Event &event) {
         + "\"memory\":\"" + hexCompact(event.memory) + "\"}");
 }
 
-void emitDaemonEvent(const char *status, const char *detail) {
-    if (!g_emitJSON) {
-        return;
-    }
-
-    std::string line = std::string("{")
+static std::string daemonEventLine(const char *status, const char *detail) {
+    return std::string("{")
         + "\"event\":\"daemon\","
         + "\"status\":\"" + jsonEscape(status) + "\","
         + "\"detail\":\"" + jsonEscape(detail) + "\""
         + "}";
-    emitJSONLine(line);
+}
+
+void emitDaemonEvent(const char *status, const char *detail) {
+    if (!g_emitJSON) {
+        return;
+    }
+    emitJSONLine(daemonEventLine(status, detail));
 }
 
 void toggleMouseMode() {
@@ -1143,6 +1105,45 @@ static void startControlFilePolling(NSString *path) {
     emitDaemonEvent("controlFile", [[NSString stringWithFormat:@"path=%@", path] UTF8String]);
 }
 
+// Parses one client line as a control command. Same contract as a
+// control-file line: one JSON object, anything else is rejected (and counted
+// against the client by DaemonSocket).
+static bool applyControlLine(const std::string& line) {
+    NSData *lineData = [NSData dataWithBytes:line.data() length:line.size()];
+    NSError *jsonErr = nil;
+    id obj = [NSJSONSerialization JSONObjectWithData:lineData options:0 error:&jsonErr];
+    if (![obj isKindOfClass:[NSDictionary class]]) return false;
+    applyControlCommand((NSDictionary *)obj);
+    return true;
+}
+
+// Listens on g_socketPath. A new client is greeted with hello (protocol and
+// pid), a `controlFile` status (the GUI resends its settings on it) and
+// `started` (the GUI's normal startup line, which it missed if it connected
+// after main entered). Socket lifecycle goes out as `socket` daemon events.
+static void startDaemonSocket() {
+    if (!g_socketPath || g_daemonSocket) return;
+    DaemonSocket *socket = new DaemonSocket();
+    socket->setEventHandler([](const std::string& detail) {
+        emitDaemonEvent("socket", detail.c_str());
+    });
+    socket->setLineHandler(applyControlLine);
+    char hello[64];
+    snprintf(hello, sizeof(hello), "protocol=1 pid=%d", (int)getpid());
+    socket->setGreetingLines({
+        daemonEventLine("hello", hello),
+        daemonEventLine("controlFile", "socket"),
+        daemonEventLine("started", "socket"),
+    });
+    // Visible to emitJSONLine only once listening, so the "listening" event
+    // itself is the first line a client can never see.
+    if (socket->start([g_socketPath UTF8String])) {
+        g_daemonSocket = socket;
+    } else {
+        delete socket;
+    }
+}
+
 // Shutdown state. `g_shutdownInProgress` is set the moment a shutdown is
 // asked for; `g_shutdownRequested` only once the Joy-Cons have been given
 // their chance to disconnect, and it is what main()'s run loop checks.
@@ -1199,6 +1200,12 @@ static void superviseDriverAndHeartbeat() {
     }
 
     const uint64_t dropped = g_jsonStream.droppedLines();
+    if (!g_telemetryRefusalLogged && g_jsonStream.refusedOpens() > 0) {
+        // Review L3: the path is neither a FIFO nor an allowed regular file.
+        g_telemetryRefusalLogged = true;
+        emitDaemonEvent("telemetryStream", "refused: --json-file target is not a FIFO");
+        fprintf(stderr, "[telemetry] --json-file target is not a FIFO; output refused\n");
+    }
     char detail[512];
     int length = snprintf(detail, sizeof(detail),
                           "packets=%u shortPackets=%llu driver=%d droppedLines=%llu",
@@ -1948,6 +1955,11 @@ static void finishShutdown() {
     if (g_driverClient) {
         [g_driverClient stop];
     }
+    if (g_daemonSocket) {
+        // Clients see EOF now; the node is unlinked so a stale path never
+        // outlives the daemon.
+        g_daemonSocket->stop();
+    }
     g_shutdownRequested = true;
     CFRunLoopStop(CFRunLoopGetMain());
 }
@@ -2027,7 +2039,13 @@ int main(int argc, const char * argv[]) {
                 g_jsonFileRequested = true;
                 const char *jsonPath = argv[++i];
                 g_jsonOutputPath = [NSString stringWithUTF8String:jsonPath];
-                g_jsonStream.setPath(jsonPath);
+                // Regular files allowed: the replay and dev scripts point this
+                // at a plain file. The GUI passes a FIFO.
+                g_jsonStream.setPath(jsonPath, /*allowRegularFile=*/true);
+            }
+            else if (arg == "--socket" && i + 1 < argc) {
+                g_emitJSON = true;
+                g_socketPath = [NSString stringWithUTF8String:argv[++i]];
             }
             else if (arg == "--control-file" && i + 1 < argc) {
                 // Path must come from the GUI, which creates the file inside
@@ -2103,6 +2121,7 @@ int main(int argc, const char * argv[]) {
         if (g_controlFilePath) {
             startControlFilePolling(g_controlFilePath);
         }
+        startDaemonSocket();
         
         std::cout << "Starting BLE manager...\n\n";
         
